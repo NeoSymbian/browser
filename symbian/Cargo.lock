@@ -2650,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "neoapp"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/neoui?rev=f624ade361878ccfd4ec87b2a939340ad5100399#f624ade361878ccfd4ec87b2a939340ad5100399"
+source = "git+https://github.com/NeoSymbian/neoui?rev=747cd200e504baa0ba2be7981838786d069a990a#747cd200e504baa0ba2be7981838786d069a990a"
 dependencies = [
  "e32",
  "neoui-proto",
@@ -2668,7 +2668,7 @@ dependencies = [
 [[package]]
 name = "neoui-proto"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/neoui?rev=f624ade361878ccfd4ec87b2a939340ad5100399#f624ade361878ccfd4ec87b2a939340ad5100399"
+source = "git+https://github.com/NeoSymbian/neoui?rev=747cd200e504baa0ba2be7981838786d069a990a#747cd200e504baa0ba2be7981838786d069a990a"
 dependencies = [
  "hmac",
  "pbkdf2",
