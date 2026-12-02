@@ -8,6 +8,7 @@
 //! - [`input`]: the address bar's text and suggestions (`br2-address`); [`chrome`]: hiding on scroll, loading;
 //! - [`controls`]: the page's controls (Back order, script dialogs, uploads; WB5a);
 //! - [`library`]: bookmarks, history, downloads and settings, and their saved text (UI4);
+//! - [`owner`]: the order of Settings' owner work on the browser's data (D4);
 //! - [`safety`]: certificates and network errors for the safety pages (UI5);
 //! - [`Engine`] / [`FakeEngine`]: the stand-in used by the host tests.
 #![no_std]
@@ -18,6 +19,7 @@ pub mod chrome;
 pub mod controls;
 pub mod input;
 pub mod library;
+pub mod owner;
 pub mod safety;
 pub mod start;
 pub mod tabs;
