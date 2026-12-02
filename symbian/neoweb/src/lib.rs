@@ -1286,14 +1286,16 @@ fn run() -> Result<(), i32> {
     app.draw()?;
 
     rt::block_on(async {
-        let mut connection = Connection::start();
+        // the engine (Servo) starts once the browser is first shown, or for a page or a clear: never for a hidden
+        // start that only measures (a NEOWEB that quits mid-start would leave it running with no client)
+        let mut connection = Connection::Offline;
         let mut stats = FrameStats::default();
         // a frame was installed this turn: its copy time (µs), for the timing after the redraw
         let mut framed: Option<u32> = None;
         let mut next = pin!(shell_event(&app));
         loop {
             // Both NEXT_EVENT requests stay pinned when a timer or the other server wakes us.
-            let pressing = m.press.map(|p| p.at + PRESS_MS).or(m.owner.retry_at());
+            let pressing = m.press.map(|p| p.at + PRESS_MS).or(m.owner.wake_at());
             let event = rt::select(
                 next.as_mut(),
                 rt::select(
@@ -1351,14 +1353,7 @@ fn run() -> Result<(), i32> {
                         }
                         AppEvent::Settings { .. } => neoapp::font_scale!(ui, app),
                         AppEvent::OwnerWork { ticket } | AppEvent::ClearTicket { ticket } => {
-                            if m.owner.work(&app, ticket) {
-                                m.owner.clearing = Some((ticket, m.lib.clear_history()));
-                                m.visited.clear();
-                                // the engine's part needs the engine: started again if it is gone
-                                if matches!(connection, Connection::Offline) {
-                                    connection = Connection::start();
-                                }
-                            }
+                            m.owner.jobs.woken(ticket)
                         }
                         AppEvent::Open { page: PAGE_PORTAL } => {
                             // Wi-Fi's "Sign in" (br2-captive): its login page in a new tab, under the banner
@@ -1385,7 +1380,11 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         AppEvent::Visible(true) => {
-                            m.owner.shown = true;
+                            if !core::mem::replace(&mut m.owner.jobs.shown, true)
+                                && matches!(connection, Connection::Offline)
+                            {
+                                connection = Connection::start();
+                            }
                             if let Some(c) = m.picked(&app) {
                                 result = connection.send(c);
                             }
@@ -1501,13 +1500,21 @@ fn run() -> Result<(), i32> {
                     break;
                 }
             }
-            // a claimed clear's engine part, once the engine is there (or known gone)
+            // owner work (D4), one ticket at a time: a claimed clear's history part now
+            if let Some(ticket) = m.owner.next(&app) {
+                m.owner.clearing = Some((ticket, m.lib.clear_history()));
+                m.visited.clear();
+                m.lib.show(&ui);
+                // the engine's part needs the engine: started if it is gone
+                if matches!(connection, Connection::Offline) {
+                    connection = Connection::start();
+                }
+            }
+            // its engine part, once the engine is there (or known gone)
             if let Some((ticket, history)) = m.owner.clearing
                 && !matches!(connection, Connection::Starting(_))
             {
                 m.owner.clearing = None;
-                // shortcut: the engine acknowledges the command, not the clear done; an event for it when the
-                // engine's protocol next changes
                 let engine = if matches!(connection, Connection::Offline) {
                     Err(e32::sys::err::KERR_SERVER_TERMINATED)
                 } else {
@@ -1518,12 +1525,14 @@ fn run() -> Result<(), i32> {
                     }
                     r
                 };
-                m.owner.cleared(&app, ticket, history, engine);
+                m.owner.settle(ticket, history, engine);
             }
-            m.owner.resend(&app);
-            if m.owner.done() {
+            m.owner.tick(&app);
+            if m.owner.jobs.done() {
                 dprintln!("neoweb: owner work done, never shown: quit");
-                return Ok(());
+                m.lib.save();
+                // not a return: dropping the polled NEXT_EVENT waits for the shell's next event (SendFuture's drop)
+                e32::process::exit(0);
             }
             if let Some(note) = m.note.take() {
                 let _ = app.note(note, "");

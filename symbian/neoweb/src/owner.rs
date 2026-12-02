@@ -4,7 +4,7 @@
 //! profile (cookies, site storage, caches), both on C:. It clears `wire::scope::BROWSER` only: the history and the
 //! start page's recents here, the cookies, site storage and cache in the engine (`Command::ClearData`); bookmarks,
 //! downloads and the browser's own settings stay. Nothing is deleted before the claim answered. A report the shell
-//! didn't take is kept and sent again ([`Unsent`]), never made again.
+//! didn't take is kept and sent again ([`Unsent`]), never made again. One ticket at a time ([`Jobs`]).
 
 use alloc::string::String;
 use alloc::vec;
@@ -13,18 +13,21 @@ use e32::fs::Fs;
 use e32::sys::err;
 use neoapp::App;
 use neoui_proto::settings::kerr;
-use neoui_proto::settings_app::owner::Unsent;
+use neoui_proto::settings_app::owner::{Unsent, refused_for_good};
 use neoui_proto::settings_app::wire::{
     self, DriveUsage, OwnerReport, capability, coverage, scope, state,
 };
+use neoweb_core::owner::Jobs;
 
 /// The engine's private folder (NEOWEBE.EXE, SID 0xE0007008: Servo's profile); a ROM NEOWEB reads it (AllFiles).
 const ENGINE_DIR: &str = "C:\\Private\\e0007008\\";
 const DRIVE_C: u8 = 2;
 /// Folders deeper than this aren't counted (the measurement is partial then).
 const DEPTH_MAX: u8 = 16;
-/// A report the shell didn't take is sent again this often while nothing else wakes NEOWEB.
+/// A report the shell didn't take, or a claim that failed for now, is tried again this often.
 const RETRY_MS: u64 = 250;
+/// How long a clear's engine part gets before the clear is reported (and a hidden NEOWEB quits).
+const SETTLE_MS: u64 = 2000;
 
 /// Tell the shell NEOWEB measures and clears the browser's data (after every connect).
 pub fn register(app: &App) {
@@ -33,63 +36,70 @@ pub fn register(app: &App) {
     }
 }
 
+/// A clear's two results: the history's and the engine's `ClearData`'s.
+type Parts = (Result<(), i32>, Result<(), i32>);
+
 #[derive(Default)]
 pub struct Owner {
+    /// The woken tickets, one worked on at a time (the shell wakes each once).
+    pub jobs: Jobs,
     unsent: Option<Unsent>,
     /// A claimed clear (its ticket) whose history part is done (its result): the engine's part waits for the engine.
     pub clearing: Option<(u32, Result<(), i32>)>,
-    /// Owner work came in this run; the user saw the browser in it (then it never quits for being done).
-    worked: bool,
-    pub shown: bool,
+    /// A clear whose engine command went out: reported at the time (ms), once the engine had time to run it.
+    settling: Option<(u32, Parts, u64)>,
 }
 
 impl Owner {
-    /// `AppEvent::OwnerWork` / `AppEvent::ClearTicket`: claim `ticket`; a measurement is done and reported here. True
-    /// for a claimed clear of the browser's data: the caller clears the history now, sets [`Owner::clearing`] and,
-    /// once the engine is there, calls [`Owner::cleared`].
-    pub fn work(&mut self, app: &App, ticket: u32) -> bool {
-        self.worked = true;
-        if self.unsent.as_ref().is_some_and(|u| u.ticket == ticket) {
-            self.resend(app);
-            return false;
-        }
-        self.resend(app); // an older one first
-        if self.unsent.is_some() || self.clearing.is_some() {
-            // not claimed: the shell wakes the owner again for a job still queued
-            dprintln!("neoweb: work {} waits", ticket);
-            return false;
-        }
+    /// Claim the next woken ticket: a measurement is done and reported here. `Some(ticket)` for a claimed clear of
+    /// the browser's data: the caller clears the history now, sets [`Owner::clearing`] and, once the engine is
+    /// there, calls [`Owner::settle`]. Nothing is deleted before the claim answered.
+    pub fn next(&mut self, app: &App) -> Option<u32> {
+        let ticket = self.jobs.take()?;
         let w = match app.claim_owner_work(ticket) {
             Ok(w) => w,
             Err(e) => {
                 dprintln!("neoweb: work {} not claimed ({})", ticket, e);
-                return false;
+                if refused_for_good(e) {
+                    self.jobs.ended(ticket);
+                } else {
+                    self.jobs.later(ticket);
+                }
+                return None;
             }
         };
         match (w.work, w.scope) {
-            (wire::WORK_CLEAR, scope::BROWSER) => return true,
+            (wire::WORK_CLEAR, scope::BROWSER) => return Some(ticket),
             (wire::WORK_CLEAR, _) => self.finish(app, ticket, failed(kerr::NOT_SUPPORTED)),
             _ => self.finish(app, ticket, measure()),
         }
-        false
+        None
     }
 
-    /// The clear `ticket` is done: `history` the history's result, `engine` the engine's `ClearData`'s.
-    pub fn cleared(
-        &mut self,
-        app: &App,
-        ticket: u32,
-        history: Result<(), i32>,
-        engine: Result<(), i32>,
-    ) {
-        // the data left, for the app's page
-        let mut r = measure();
-        (r.state, r.committed_scope, r.result) = match history.and(engine) {
-            Ok(()) => (state::COMMITTED, scope::BROWSER, 0),
-            // a part may be gone: never reported as nothing done
-            Err(e) => (state::PARTIAL, 0, e.min(0)),
-        };
-        self.finish(app, ticket, r);
+    /// The clear `ticket`'s engine command went out (`engine`, its result): reported once the engine ran it.
+    pub fn settle(&mut self, ticket: u32, history: Result<(), i32>, engine: Result<(), i32>) {
+        // shortcut: NEOWEBE completes ClearData when it queues it, and a client that goes at once can make it quit
+        // before running it (serve.rs checks `quit` first): a fixed wait, until the engine reports the clear done
+        let wait = if engine.is_ok() { SETTLE_MS } else { 0 };
+        self.settling = Some((ticket, (history, engine), e32::time::millis() + wait));
+    }
+
+    /// From the event loop: a settled clear reported, an untaken report sent again.
+    pub fn tick(&mut self, app: &App) {
+        if let Some((ticket, (history, engine), at)) = self.settling
+            && e32::time::millis() >= at
+        {
+            self.settling = None;
+            // the data left, for the app's page
+            let mut r = measure();
+            (r.state, r.committed_scope, r.result) = match history.and(engine) {
+                Ok(()) => (state::COMMITTED, scope::BROWSER, 0),
+                // a part may be gone: never reported as nothing done
+                Err(e) => (state::PARTIAL, 0, e.min(0)),
+            };
+            self.finish(app, ticket, r);
+        }
+        self.resend(app);
     }
 
     fn finish(&mut self, app: &App, ticket: u32, report: OwnerReport) {
@@ -103,25 +113,25 @@ impl Owner {
         self.resend(app);
     }
 
-    /// Send the report the shell didn't take yet, exactly as made.
-    pub fn resend(&mut self, app: &App) {
+    /// Send the report the shell didn't take yet, exactly as made; its ticket is over once taken (or given up).
+    fn resend(&mut self, app: &App) {
         if let Some(u) = self.unsent.take() {
-            let r = app.finish_owner_work(u.ticket, &u.report);
+            let (ticket, r) = (u.ticket, app.finish_owner_work(u.ticket, &u.report));
             if let Err(e) = r {
-                dprintln!("neoweb: report {} not taken ({})", u.ticket, e);
+                dprintln!("neoweb: report {} not taken ({})", ticket, e);
             }
             self.unsent = u.after(r);
+            if self.unsent.is_none() {
+                self.jobs.ended(ticket);
+            }
         }
     }
 
-    /// When to send an untaken report again (the event loop's timer).
-    pub fn retry_at(&self) -> Option<u64> {
-        self.unsent.as_ref().map(|_| e32::time::millis() + RETRY_MS)
-    }
-
-    /// Started only for owner work, never shown, and all of it reported: NEOWEB quits.
-    pub fn done(&self) -> bool {
-        self.worked && !self.shown && self.unsent.is_none() && self.clearing.is_none()
+    /// When the event loop must come back: a report to send again, a claim to make, a clear to report.
+    pub fn wake_at(&self) -> Option<u64> {
+        let now = e32::time::millis();
+        let retry = (self.unsent.is_some() || self.jobs.waiting()).then_some(now + RETRY_MS);
+        retry.into_iter().chain(self.settling.map(|s| s.2)).min()
     }
 }
 
