@@ -16,7 +16,7 @@ use neoweb_ui::{BookmarkRow, BrowserApp, BrowserState, DownloadRow, HistoryRow};
 use slint::ComponentHandle;
 
 /// NEOWEB's private folder (SID 0xE0007001).
-const DIR: &str = "C:\\Private\\e0007001\\";
+pub const DIR: &str = "C:\\Private\\e0007001\\";
 /// The download notifications' ids start here (the app's own numbering).
 const NOTIFY_BASE: u32 = 0x1000;
 
@@ -42,7 +42,7 @@ fn load(name: &str) -> String {
     read().unwrap_or_default()
 }
 
-fn save(name: &str, text: &str) {
+fn save(name: &str, text: &str) -> Result<(), i32> {
     // a temporary file replaces the old one only once written: a full disk keeps the old library (review #12)
     let write = || -> Result<(), i32> {
         let fs = Fs::connect()?;
@@ -55,9 +55,11 @@ fn save(name: &str, text: &str) {
         }
         fs.replace_file(&tmp, &format!("{DIR}{name}"))
     };
-    if let Err(e) = write() {
+    let r = write();
+    if let Err(e) = r {
         e32::dprintln!("neoweb: saving {} failed {}", name, e);
     }
+    r
 }
 
 /// What a library action asks of the browser.
@@ -112,16 +114,16 @@ impl Library {
     pub fn save(&mut self) {
         let [b, h, d, s] = core::mem::take(&mut self.dirty);
         if b {
-            save("bookmarks.txt", &self.bookmarks.encode());
+            let _ = save("bookmarks.txt", &self.bookmarks.encode());
         }
         if h {
-            save("history.txt", &self.history.encode());
+            let _ = save("history.txt", &self.history.encode());
         }
         if d {
-            save("downloads.txt", &self.downloads.encode());
+            let _ = save("downloads.txt", &self.downloads.encode());
         }
         if s {
-            save("settings.txt", &self.settings.encode());
+            let _ = save("settings.txt", &self.settings.encode());
         }
     }
 
@@ -459,6 +461,13 @@ impl Library {
     pub fn cleared(&mut self) {
         self.history.clear();
         self.dirty[1] = true;
+    }
+
+    /// The history cleared and written now (Settings' clear, D4): the error when the file kept it.
+    pub fn clear_history(&mut self) -> Result<(), i32> {
+        self.history.clear();
+        self.dirty[1] = false;
+        save("history.txt", &self.history.encode())
     }
 
     /// The engine's report on a download: the model, the rate and the shade entry (with its progress bar).

@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod engine;
 mod library;
+mod owner;
 
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
@@ -133,6 +134,8 @@ struct Model {
     captive: Option<(u32, String)>,
     /// sites opened anyway past a certificate error (B10): their header says Not secure for this run
     unsafe_hosts: Vec<String>,
+    /// Settings' measure and clear of the browser's data (D4)
+    owner: owner::Owner,
 }
 
 impl Model {
@@ -1250,8 +1253,14 @@ fn bare(url: &str) -> &str {
 
 fn run() -> Result<(), i32> {
     let app = App::connect()?;
+    owner::register(&app);
     let ui = BrowserApp::new().map_err(|_| -2)?;
     ui.global::<Theme>().set_dp(app.dp);
+    // the text size Settings chose (D7): now and on each change
+    if let Err(e) = app.watch_font_scale() {
+        dprintln!("neoweb: font size not watched {}", e);
+    }
+    neoapp::font_scale!(ui, app);
     let tiles: Vec<ShortcutTile> = start::SHORTCUTS
         .iter()
         .map(|t| ShortcutTile {
@@ -1284,7 +1293,7 @@ fn run() -> Result<(), i32> {
         let mut next = pin!(shell_event(&app));
         loop {
             // Both NEXT_EVENT requests stay pinned when a timer or the other server wakes us.
-            let pressing = m.press.map(|p| p.at + PRESS_MS);
+            let pressing = m.press.map(|p| p.at + PRESS_MS).or(m.owner.retry_at());
             let event = rt::select(
                 next.as_mut(),
                 rt::select(
@@ -1340,6 +1349,17 @@ fn run() -> Result<(), i32> {
                         AppEvent::Notified { id, action } => {
                             m.lib.notified(&app, &ui, id, action.into())
                         }
+                        AppEvent::Settings { .. } => neoapp::font_scale!(ui, app),
+                        AppEvent::OwnerWork { ticket } | AppEvent::ClearTicket { ticket } => {
+                            if m.owner.work(&app, ticket) {
+                                m.owner.clearing = Some((ticket, m.lib.clear_history()));
+                                m.visited.clear();
+                                // the engine's part needs the engine: started again if it is gone
+                                if matches!(connection, Connection::Offline) {
+                                    connection = Connection::start();
+                                }
+                            }
+                        }
                         AppEvent::Open { page: PAGE_PORTAL } => {
                             // Wi-Fi's "Sign in" (br2-captive): its login page in a new tab, under the banner
                             let arg = app.arg().unwrap_or_default();
@@ -1365,6 +1385,7 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         AppEvent::Visible(true) => {
+                            m.owner.shown = true;
                             if let Some(c) = m.picked(&app) {
                                 result = connection.send(c);
                             }
@@ -1479,6 +1500,30 @@ fn run() -> Result<(), i32> {
                     m.crash(&ui, alloc::format!("engine IPC {}", error));
                     break;
                 }
+            }
+            // a claimed clear's engine part, once the engine is there (or known gone)
+            if let Some((ticket, history)) = m.owner.clearing
+                && !matches!(connection, Connection::Starting(_))
+            {
+                m.owner.clearing = None;
+                // shortcut: the engine acknowledges the command, not the clear done; an event for it when the
+                // engine's protocol next changes
+                let engine = if matches!(connection, Connection::Offline) {
+                    Err(e32::sys::err::KERR_SERVER_TERMINATED)
+                } else {
+                    let r = connection.send(Command::ClearData);
+                    if let Err(error) = r {
+                        connection = Connection::Offline;
+                        m.crash(&ui, alloc::format!("engine IPC {}", error));
+                    }
+                    r
+                };
+                m.owner.cleared(&app, ticket, history, engine);
+            }
+            m.owner.resend(&app);
+            if m.owner.done() {
+                dprintln!("neoweb: owner work done, never shown: quit");
+                return Ok(());
             }
             if let Some(note) = m.note.take() {
                 let _ = app.note(note, "");
