@@ -208,6 +208,10 @@ pub(crate) fn start_servo(
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
     let config_dir = std::path::PathBuf::from(CONFIG_DIR);
     let _ = std::fs::create_dir_all(&config_dir);
+    // Servo's SQLite stores (client storage, web storage, IndexedDB) open it without the drive, "/Private/..." (the
+    // fork's storage::shared::sqlite_path), which P.I.P.S. resolves on the current drive: the launch drive (Z: for
+    // a ROM NEOWEBE) until this makes it C:
+    let _ = std::env::set_current_dir(&config_dir);
     let opts = servo::Opts {
         config_dir: Some(config_dir),
         ..Default::default()
