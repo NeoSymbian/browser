@@ -46,6 +46,8 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("network_use_webpki_roots", true),
     // contenteditable: typing, Backspace and Enter in an editing host go through execCommand (browser WB5a)
     ("dom_exec_command_enabled", true),
+    // IndexedDB (W6 B1): off in Servo by default; its SQLite files open with unix-dotfile on Symbian
+    ("dom_indexeddb_enabled", true),
     // where a frame's time goes (fork/servo painter.rs), every 2 s on the debug log while painting (WB5b)
     ("paint_timing_log", true),
 ];
@@ -208,6 +210,10 @@ pub(crate) fn start_servo(
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
     let config_dir = std::path::PathBuf::from(CONFIG_DIR);
     let _ = std::fs::create_dir_all(&config_dir);
+    // Servo's SQLite stores (client storage, web storage, IndexedDB) open it without the drive, "/Private/..." (the
+    // fork's storage::shared::sqlite_path), which P.I.P.S. resolves on the current drive: the launch drive (Z: for
+    // a ROM NEOWEBE) until this makes it C:
+    let _ = std::env::set_current_dir(&config_dir);
     let opts = servo::Opts {
         config_dir: Some(config_dir),
         ..Default::default()
