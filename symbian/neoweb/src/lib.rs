@@ -1260,6 +1260,10 @@ fn run() -> Result<(), i32> {
     if let Err(e) = app.watch_font_scale() {
         dprintln!("neoweb: font size not watched {}", e);
     }
+    // the UI language Settings chose (O2): the kit's strings follow it
+    if let Err(e) = app.watch_language() {
+        dprintln!("neoweb: language not watched {}", e);
+    }
     neoapp::font_scale!(ui, app);
     let tiles: Vec<ShortcutTile> = start::SHORTCUTS
         .iter()
@@ -1351,7 +1355,10 @@ fn run() -> Result<(), i32> {
                         AppEvent::Notified { id, action } => {
                             m.lib.notified(&app, &ui, id, action.into())
                         }
-                        AppEvent::Settings { .. } => neoapp::font_scale!(ui, app),
+                        AppEvent::Settings { .. } => {
+                            neoapp::font_scale!(ui, app);
+                            app.language();
+                        }
                         AppEvent::OwnerWork { ticket } | AppEvent::ClearTicket { ticket } => {
                             m.owner.jobs.woken(ticket)
                         }

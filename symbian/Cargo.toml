@@ -8,8 +8,8 @@ members = ["neoweb", "pipsprobe"]
 
 [workspace.dependencies]
 e32 = { git = "https://github.com/NeoSymbian/e32-rs", rev = "f808b4399cb91724821bf89aad43eb31aa3b8111", features = ["critical-section"] }
-neoui-proto = { git = "https://github.com/NeoSymbian/neoui", rev = "747cd200e504baa0ba2be7981838786d069a990a" }
-neoapp = { git = "https://github.com/NeoSymbian/neoui", rev = "747cd200e504baa0ba2be7981838786d069a990a" }
+neoui-proto = { git = "https://github.com/NeoSymbian/neoui", rev = "fde284d1cca09ddc2f2e26321d612f2db523f91d" }
+neoapp = { git = "https://github.com/NeoSymbian/neoui", rev = "fde284d1cca09ddc2f2e26321d612f2db523f91d" }
 slint = { version = "=1.18.1", default-features = false, features = ["compat-1-2", "unsafe-single-threaded", "libm", "renderer-software"] }
 neoweb-core = { path = "../app/neoweb-core" }
 neoweb-ui = { path = "../app/neoweb-ui" }
