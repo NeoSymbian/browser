@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# NEOWEB's own strings in hy (none yet: its text stays English; the kit's come from neoui's po/).
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: hy\n"

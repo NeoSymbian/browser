@@ -15,5 +15,7 @@ slint = { workspace = true }
 neoui-kit = { workspace = true }
 
 [dev-dependencies]
+# po::check: the app's po/ against its @tr strings (O2)
+neoui-kit = { workspace = true }
 png = { workspace = true }
 neoweb-core = { workspace = true }

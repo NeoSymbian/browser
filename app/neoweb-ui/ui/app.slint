@@ -6,7 +6,7 @@ import "@neoui/fonts/NeoSans-Medium.ttf";
 import "@neoui/fonts/NeoSans-SemiBold.ttf";
 import "@neoui/fonts/NeoSans-Bold.ttf";
 import "@neoui/fonts/DejaVuSans.ttf";
-import { Theme, Kit, Scroll, Glyph, HeaderButton, KeyboardFocus } from "@neoui/kit.slint";
+import { Theme, Kit, Scroll, Glyph, HeaderButton, KeyboardFocus, Alphabets } from "@neoui/kit.slint";
 import { FieldInput } from "@neoui/components/controls.slint";
 import { CaptiveBanner, CertErrorPage, CrashedPage, FakePages, OfflinePage, WebPage } from "pages.slint";
 import { PromptSheet, SelectSheet, UploadSheet, LoginSheet, OptionsSheet, LinkMenu, SiteInfoSheet, SelectRow, RecentFile } from "sheets.slint";
@@ -675,6 +675,8 @@ component SelectionBar inherits Rectangle {
 export component BrowserApp inherits Window {
     default-font-family: "NeoSans";
     background: Theme.bg;
+    // every letter the kit's translations (hy, ru) and typed text may hold, baked in
+    Alphabets { }
     // neoapp sizes the window in surface pixels. Use the same bounds for the image, Resize and page touches.
     out property <int> page-top-px: round((Theme.header-h + (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px);
     out property <int> page-width-px: round(root.width / 1px);
