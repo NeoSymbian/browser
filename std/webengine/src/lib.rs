@@ -46,6 +46,8 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("network_use_webpki_roots", true),
     // contenteditable: typing, Backspace and Enter in an editing host go through execCommand (browser WB5a)
     ("dom_exec_command_enabled", true),
+    // IndexedDB (W6 B1): off in Servo by default; its SQLite files open with unix-dotfile on Symbian
+    ("dom_indexeddb_enabled", true),
     // where a frame's time goes (fork/servo painter.rs), every 2 s on the debug log while painting (WB5b)
     ("paint_timing_log", true),
 ];
