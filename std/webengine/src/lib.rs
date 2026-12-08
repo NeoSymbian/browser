@@ -50,7 +50,22 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("dom_indexeddb_enabled", true),
     // where a frame's time goes (fork/servo painter.rs), every 2 s on the debug log while painting (WB5b)
     ("paint_timing_log", true),
+    // the DOM features real sites need (WB8b, docs apps/browser/wb8-sites.md), off in Servo 0.8 by default. Left off:
+    // dom_web_animations_enabled (Element.animate returns an Animation without play/finished/onfinish, so sites that
+    // find animate() break where CSS transitions work) and layout_css_container_queries_enabled (Servo's
+    // query_container_size is todo!(): the first @container would abort the engine)
+    ("dom_intersection_observer_enabled", true),
+    ("dom_fontface_enabled", true),
+    ("viewport_meta_enabled", true),
+    ("dom_visual_viewport_enabled", true),
+    // parsed only: Servo lays a multicol element out as one column
+    ("layout_css_columns_enabled", true),
 ];
+
+/// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
+/// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
+/// for serve.rs's DESKTOP_AGENT.
+const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
 
 /// The engine's private folder (its SID, 0xE0007008): profile, storage, caches.
 const CONFIG_DIR: &str = "C:/Private/e0007008/profile";
@@ -205,6 +220,7 @@ pub(crate) fn start_servo(
     for (name, value) in INTERPRETER_PREFS {
         prefs.set_value(name, PrefValue::Bool(*value));
     }
+    prefs.user_agent = MOBILE_AGENT.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder

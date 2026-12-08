@@ -165,6 +165,8 @@ struct Delegate {
     /// for a page's new windows
     ctx: Rc<crate::swgl::SwglRenderingContext>,
     dpr: std::cell::Cell<f32>,
+    /// when each page's load started, for the debug log's `neowebe: load` line (WB8d)
+    load_started: RefCell<std::collections::HashMap<servo::WebViewId, std::time::Instant>>,
 }
 
 impl Delegate {
@@ -290,6 +292,17 @@ impl WebViewDelegate for Delegate {
             LoadStatus::HeadParsed => Load::HeadParsed,
             LoadStatus::Complete | LoadStatus::Stopped => Load::Complete,
         };
+        // WB8d's measure: `neowebe: load Complete MS URL`, MS from Started (the time NEOWEB shows the page loading)
+        let mut started = self.load_started.borrow_mut();
+        if matches!(status, LoadStatus::Started) {
+            started.insert(view.id(), std::time::Instant::now());
+        } else if let Some(t) = started.get(&view.id()) {
+            let url = view.url().map(|u| u.to_string()).unwrap_or_default();
+            let line = format!("neowebe: load {status:?} {} ms {url}", t.elapsed().as_millis());
+            // the debug port takes under 256 bytes a line
+            println!("{}", &line[..line.floor_char_boundary(240)]);
+        }
+        drop(started);
         self.page(&view, Event::Load(load));
     }
 
@@ -747,6 +760,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         downloads: Default::default(),
         ctx: ctx.clone(),
         dpr: std::cell::Cell::new(2.75),
+        load_started: Default::default(),
     });
     let user_content = Rc::new(UserContentManager::new(&servo));
     user_content.add_script(Rc::new(UserScript::new(LOGIN_SCRIPT.into(), None)));
