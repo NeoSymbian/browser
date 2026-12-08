@@ -63,6 +63,8 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("layout_css_columns_enabled", true),
     // Media Source Extensions (WB7b, the fork's MediaSource/SourceBuffer over std/media-neo's parsers): YouTube needs it
     ("dom_media_source_enabled", true),
+    // CSS masks (WB8c): icons drawn as `background: currentColor` + `mask-image` were solid squares
+    ("layout_css_masking_enabled", true),
 ];
 
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
