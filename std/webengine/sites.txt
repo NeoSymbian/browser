@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# WB8's gate sites (docs apps/browser/wb8-sites.md, "The site list and timings") and how their load time is measured
+# on the Pixel over Wi-Fi. One line a site: URL, then what "works" means.
+#
+# The measure (WB8d): open the URL in NEOWEB (address bar, Go) and read the debug log. NEOWEBE prints, per page:
+#   neowebe: load HeadParsed MS URL      MS since Load::Started, i.e. since NEOWEB shows the page loading
+#   neowebe: load Complete MS URL        the table's number (Stopped instead when the load was cancelled)
+# and, while it paints, every 2 s the painter's `paint_timing_log` line (where a frame's time goes). Take the median
+# of three loads, the first one with an empty cache (Settings, Clear data), and note what did not work.
+# Headless instead, with engine start-up and 3 s of settling included:
+#   NEOWEBE.EXE --shot URL C:\data\shot.png [--dpr 2.75] [--timeout 120] [--settle 3]
+# prints `neowebe: shot URL ok: MS ms, F frames`.
+# Intl (WB8a) shows in the log as `ICU data: Z:\resource\neoweb\icudt78l.dat, 1971584 bytes` at the engine's start.
+https://en.m.wikipedia.org/wiki/Armenia                 article text, images, sections open and close
+https://github.com/servo/servo                          repo page; a file: https://github.com/servo/servo/blob/main/README.md (module scripts, WB8c)
+https://www.reddit.com/r/Armenia/                       the feed scrolls and loads more (IntersectionObserver)
+https://www.bbc.com/news                                headlines, images
+https://news.ycombinator.com/                           the list, a comments page
+https://developer.mozilla.org/en-US/docs/Web/JavaScript icons (FontFace), the menu
+https://m.youtube.com/                                  home, search, a watch page (MSE: WB7)
+https://github.com/login                                sign-in form, then signed in after an engine restart (WB8e)
+https://accounts.google.com/                            sign-in (WB8e)
+https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_4K.webm   the WebM plays (WB7)
