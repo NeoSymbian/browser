@@ -61,6 +61,8 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("dom_visual_viewport_enabled", true),
     // parsed only: Servo lays a multicol element out as one column
     ("layout_css_columns_enabled", true),
+    // Media Source Extensions (WB7b, the fork's MediaSource/SourceBuffer over std/media-neo's parsers): YouTube needs it
+    ("dom_media_source_enabled", true),
 ];
 
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
