@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "media-neo"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "NEOWEBE's servo-media backend (docs apps/browser/wb7-media.md, WB7a): <video>/<audio>, MSE, WebAudio"
+
+[dependencies]
+# the Servo fork's media crates (branch wb7: media-embedder + the MSE contract), as webengine pins Servo
+servo-media = { path = "../../../../fork/servo/components/media/servo-media" }
+servo-media-audio = { path = "../../../../fork/servo/components/media/audio" }
+servo-media-player = { path = "../../../../fork/servo/components/media/player" }
+servo-media-streams = { path = "../../../../fork/servo/components/media/streams" }
+servo-media-traits = { path = "../../../../fork/servo/components/media/traits" }
+servo-media-webrtc = { path = "../../../../fork/servo/components/media/webrtc" }
+# WebRTC, media streams and capture devices: Servo's dummy ones
+servo-media-dummy = { path = "../../../../fork/servo/components/media/backends/dummy" }
+servo-base = { path = "../../../../fork/servo/components/shared/base" }
+# Files' containers and decoders (FA12), unchanged: MP4, Matroska/WebM; H.264, VP8, VP9; AAC, Vorbis, Opus
+neo-format-media = { git = "https://github.com/NeoSymbian/files", rev = "00567a7a1cf94416e0123f44e229c4e87f595ff0", features = ["video"] }
+neo-format-archive = { git = "https://github.com/NeoSymbian/files", rev = "00567a7a1cf94416e0123f44e229c4e87f595ff0" }
+# fMP4 init and media segments for MSE: the version neo-format-media pins
+shiguredo_mp4 = "=2026.6.0-canary.3"
+log = "0.4"
+
+[target.'cfg(target_os = "symbian")'.dependencies]
+e32.workspace = true
+# NeoAudio's protocol (AUDIOD), the rev Files pins
+neoaudio = { git = "https://github.com/NeoSymbian/neohw", rev = "231a7a14967604bfa173ecbb72c25bb4f6cbd15b" }
+
+[lints.rust]
+# NeoSymbian's target_os, unknown to host builds
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("symbian"))'] }

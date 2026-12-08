@@ -1617,6 +1617,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "encoding_c"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1846,7 +1852,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -2644,6 +2650,9 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "write16",
  "zerovec",
 ]
 
@@ -2663,6 +2672,8 @@ dependencies = [
  "icu_locale_core",
  "icu_properties_data",
  "icu_provider",
+ "serde",
+ "unicode-bidi",
  "zerotrie",
  "zerovec",
 ]
@@ -3282,6 +3293,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "media-neo"
+version = "0.1.0"
+dependencies = [
+ "e32",
+ "log",
+ "neo-format-archive",
+ "neo-format-media",
+ "neoaudio",
+ "servo-base",
+ "servo-media",
+ "servo-media-audio",
+ "servo-media-dummy",
+ "servo-media-player",
+ "servo-media-streams",
+ "servo-media-traits",
+ "servo-media-webrtc",
+ "shiguredo_mp4",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3325,6 +3356,15 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -3523,6 +3563,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "neo-format-archive"
+version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/files?rev=00567a7a1cf94416e0123f44e229c4e87f595ff0#00567a7a1cf94416e0123f44e229c4e87f595ff0"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
+name = "neo-format-media"
+version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/files?rev=00567a7a1cf94416e0123f44e229c4e87f595ff0#00567a7a1cf94416e0123f44e229c4e87f595ff0"
+dependencies = [
+ "neo-format-archive",
+ "opus-rs",
+ "rust_h264",
+ "rusty_vp9",
+ "shiguredo_mp4",
+ "symphonia-codec-aac",
+ "symphonia-codec-vorbis",
+ "symphonia-core",
+ "vp8-decoder",
+]
+
+[[package]]
+name = "neoaudio"
+version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/neohw?rev=231a7a14967604bfa173ecbb72c25bb4f6cbd15b#231a7a14967604bfa173ecbb72c25bb4f6cbd15b"
+
+[[package]]
 name = "neoget"
 version = "0.1.0"
 dependencies = [
@@ -3674,6 +3744,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -3931,6 +4002,15 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "opus-rs"
+version = "0.1.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "ordered-channel"
@@ -4239,7 +4319,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -4860,6 +4940,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "git+https://github.com/NeoSymbian/rust_h264?rev=77b87a5a17f6882ddfa9106205f32ff0b62d59c4#77b87a5a17f6882ddfa9106205f32ff0b62d59c4"
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4987,6 +5072,14 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_vp9"
+version = "0.3.0"
+source = "git+https://github.com/NeoSymbian/rusty_vp9?rev=108144251907edbfd97415912c81d1a545c8fa70#108144251907edbfd97415912c81d1a545c8fa70"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "ryu"
@@ -6665,6 +6758,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shiguredo_mp4"
+version = "2026.6.0-canary.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7589d27eb9d3ba5dda8467b65bf87777381880ff2f1d8034a9b367c10a99c49"
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6809,6 +6908,12 @@ name = "speexdsp-resampler"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b72d540d5c565dbe1f891d7e21ceb21d2649508306782f1066989fccb0b363d3"
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "spki"
@@ -7142,6 +7247,54 @@ name = "symbian-cc"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "symphonia-codec-aac"
+version = "0.6.1"
+source = "git+https://github.com/NeoSymbian/Symphonia?rev=a8f221f7d99078be597bef205bff54b52bdb2d4e#a8f221f7d99078be597bef205bff54b52bdb2d4e"
+dependencies = [
+ "log",
+ "num-traits",
+ "once_cell",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.6.1"
+source = "git+https://github.com/NeoSymbian/Symphonia?rev=a8f221f7d99078be597bef205bff54b52bdb2d4e#a8f221f7d99078be597bef205bff54b52bdb2d4e"
+dependencies = [
+ "log",
+ "num-traits",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-common"
+version = "0.6.1"
+source = "git+https://github.com/NeoSymbian/Symphonia?rev=a8f221f7d99078be597bef205bff54b52bdb2d4e#a8f221f7d99078be597bef205bff54b52bdb2d4e"
+dependencies = [
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-core"
+version = "0.6.1"
+source = "git+https://github.com/NeoSymbian/Symphonia?rev=a8f221f7d99078be597bef205bff54b52bdb2d4e#a8f221f7d99078be597bef205bff54b52bdb2d4e"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "embedded-io 0.7.1",
+ "hashbrown 0.16.1",
+ "log",
+ "num-complex",
+ "num-traits",
+ "once_cell",
+ "smallvec",
 ]
 
 [[package]]
@@ -7703,6 +7856,9 @@ name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+dependencies = [
+ "smallvec",
+]
 
 [[package]]
 name = "unicode-ident"
@@ -7937,6 +8093,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
 
 [[package]]
+name = "vp8-decoder"
+version = "0.1.3"
+source = "git+https://github.com/NeoSymbian/vp8?rev=e8bb46e8bd0ab0e5431c7da2fe7c207e53d3b500#e8bb46e8bd0ab0e5431c7da2fe7c207e53d3b500"
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8158,6 +8319,7 @@ dependencies = [
  "image",
  "ipc-channel",
  "log",
+ "media-neo",
  "neoweb-core",
  "neoweb-proto",
  "rustls",
@@ -8651,6 +8813,9 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "wuff"
