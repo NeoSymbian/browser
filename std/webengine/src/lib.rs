@@ -10,6 +10,7 @@ unsafe extern "C" {
     pub(crate) fn cxxrt_heap_check();
 }
 
+mod logins;
 mod random;
 mod resources;
 mod serve;
@@ -42,7 +43,7 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("js_native_regex_enabled", false),
     ("js_wasm_enabled", false),
     ("js_asmjs_enabled", false),
-    // rustls' bundled roots: there is no system certificate store
+    // rustls' webpki verifier: there is no platform verifier; its roots are ROOTS (or webpki's built-in ones)
     ("network_use_webpki_roots", true),
     // contenteditable: typing, Backspace and Enter in an editing host go through execCommand (browser WB5a)
     ("dom_exec_command_enabled", true),
@@ -69,6 +70,14 @@ const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153
 
 /// The engine's private folder (its SID, 0xE0007008): profile, storage, caches.
 const CONFIG_DIR: &str = "C:/Private/e0007008/profile";
+
+/// The root certificates (WB8e): a PEM bundle, Mozilla's in the ROM (`data.txt`), the copy on C: first (where roots a
+/// user adds go). The fork takes a file as the whole root store; with neither, webpki's built-in roots. Files' certificate
+/// viewer opens the same file.
+const ROOTS: [&str; 2] = [
+    "C:/resource/neoweb/certs/roots.pem",
+    "Z:/resource/neoweb/certs/roots.pem",
+];
 
 /// Servo's log (the `log` crate) on the debug log: warnings and errors, or everything to `level` when NEOWEBE is
 /// started with `--log debug|info|trace`.
@@ -232,6 +241,10 @@ pub(crate) fn start_servo(
     let _ = std::env::set_current_dir(&config_dir);
     let opts = servo::Opts {
         config_dir: Some(config_dir),
+        certificate_path: ROOTS
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(|p| (*p).to_owned()),
         ..Default::default()
     };
     let servo = ServoBuilder::default()

@@ -182,6 +182,8 @@ enum Pending {
     Select(SelectElement),
     Files(FilePicker),
     Clipboard(StringRequest),
+    /// A sent sign-in, until Save password is answered (only the latest is kept).
+    Login(neoweb_core::passwords::Login),
 }
 
 /// The controls waiting for NEOWEB, by protocol id. An unanswered one is answered by its `Drop` (Servo's default:
@@ -211,17 +213,6 @@ impl Controls {
 
 /// The start of the console line helper.js writes for a download link.
 const DOWNLOAD_MARK: &str = "neoweb:download ";
-
-/// The start of the console line [`LOGIN_SCRIPT`] writes.
-const LOGIN_MARK: &str = "neoweb:login ";
-
-/// Run in every page: a form sent with a password reports its user name, for Save password (br2-login-save, B11).
-const LOGIN_SCRIPT: &str = r#"addEventListener('submit', e => {
-  const f = e.target, pw = f.querySelector && f.querySelector('input[type=password]');
-  if (!pw || !pw.value || e.defaultPrevented) return;
-  const u = [...f.querySelectorAll('input')].find(i => i !== pw && /^(text|email|tel|)$/.test(i.type) && i.value);
-  console.log('neoweb:login ' + (u ? u.value : ''));
-}, true);"#;
 
 /// Our error page's console line after the token: ` cert|net <base64 certificate or -> <reason>` (UI5).
 fn page_error(view: &WebView, line: &str) -> Option<Event> {
@@ -357,7 +348,7 @@ impl WebViewDelegate for Delegate {
         self.post(Event::Crashed(reason));
     }
 
-    fn show_embedder_control(&self, _: WebView, control: EmbedderControl) {
+    fn show_embedder_control(&self, view: WebView, control: EmbedderControl) {
         let mut c = self.controls.borrow_mut();
         let ctl = control.id();
         let event = match control {
@@ -367,6 +358,11 @@ impl WebViewDelegate for Delegate {
                     return;
                 }
                 c.ime = Some(ctl);
+                // a touched field of a sign-in form gets the site's saved sign-in (B11, WB8e); not from inside
+                // Servo's callback
+                if let Some(script) = crate::logins::fill_script(&view) {
+                    defer(move || view.evaluate_javascript(&script, |_| {}));
+                }
                 Event::Keyboard {
                     mode: keyboard_mode(im.input_method_type()),
                 }
@@ -464,9 +460,24 @@ impl WebViewDelegate for Delegate {
             }
             return;
         }
-        // LOGIN_SCRIPT's report; a page can fake it, but all it gets is our own "Save password?" sheet
-        if let Some(user) = message.strip_prefix(LOGIN_MARK) {
-            self.post(Event::Login { user: user.into() });
+        // logins::script's report; a page can fake it, but all it gets is our own "Save password?" sheet, and a
+        // saved sign-in is kept for the page's own host
+        if let Some(rest) = message.strip_prefix(crate::logins::MARK) {
+            let site = view.url().and_then(|u| u.host_str().map(str::to_owned));
+            if let (Some(site), Some((user, password))) =
+                (site, neoweb_core::passwords::parse_report(rest))
+            {
+                let mut c = self.controls.borrow_mut();
+                c.open.retain(|(.., p)| !matches!(p, Pending::Login(_)));
+                let login = neoweb_core::passwords::Login {
+                    site,
+                    user: user.clone(),
+                    password,
+                };
+                let id = c.add(None, Pending::Login(login));
+                drop(c);
+                self.post(Event::Login { id, user });
+            }
         } else if let Some(url) = message.strip_prefix(DOWNLOAD_MARK)
             && url.starts_with("http")
             // only right after the user touched the page: a page's own console line is no download (review #7)
@@ -548,6 +559,7 @@ fn answer(d: &Delegate, cmd: Command) {
             }
         }
         (Pending::Clipboard(r), Command::Clipboard { text, .. }) => r.success(text),
+        (Pending::Login(login), Command::Answer { ok: true, .. }) => crate::logins::save(login),
         _ => {} // a mismatched answer: the control answers on drop
     }
 }
@@ -763,7 +775,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         load_started: Default::default(),
     });
     let user_content = Rc::new(UserContentManager::new(&servo));
-    user_content.add_script(Rc::new(UserScript::new(LOGIN_SCRIPT.into(), None)));
+    user_content.add_script(Rc::new(UserScript::new(crate::logins::script(), None)));
     user_content.add_script(Rc::new(UserScript::new(HELPER_SCRIPT.into(), None)));
     let mobile_agent = servo::pref!(user_agent);
     // Settings' text size, for every page (new ones too)
@@ -866,6 +878,14 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 }
                 Command::DownloadOp { id, op } => {
                     delegate.downloads.borrow_mut().op(id, op, delegate.poster())
+                }
+                // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6
+                Command::Prefs { js, cookies } => {
+                    servo.set_preference("dom_scripting_enabled", PrefValue::Bool(js));
+                    servo.set_preference(
+                        "network_cookies_block_third_party",
+                        PrefValue::Bool(cookies != 0),
+                    );
                 }
                 Command::DesktopSite(on) => {
                     let agent = if on { DESKTOP_AGENT.into() } else { mobile_agent.clone() };
@@ -1039,7 +1059,7 @@ const HELPER_SCRIPT: &str = include_str!("helper.js");
 const DESKTOP_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Servo/0.8.0 Firefox/140.0";
 
 /// `s` as a JavaScript string literal.
-fn js_str(s: &str) -> String {
+pub(crate) fn js_str(s: &str) -> String {
     let mut o = String::from('"');
     for c in s.chars() {
         match c {

@@ -400,11 +400,13 @@ export component UploadSheet inherits Sheet {
     }
 }
 
-// br2-login-save (B11): Save stays off until there is a secure store; Never · Not now answer.
+// br2-login-save (B11): Save only with the store enabled (`can-save`, NEOWEBE's passwords::PASSWORDS_ENABLED);
+// Never · Not now · Save answer.
 export component LoginSheet inherits Sheet {
     in property <string> site;
     in property <string> user;
-    callback answered(int); // 0 Never, 1 Not now
+    in property <bool> can-save;
+    callback answered(int); // 0 Never, 1 Not now, 2 Save
     dismissed => {
         root.answered(1);
     }
@@ -504,7 +506,7 @@ export component LoginSheet inherits Sheet {
         x: 20 * Theme.dp;
         width: parent.width - 40 * Theme.dp;
         height: 26 * Theme.dp;
-        text: "Kept on this phone only (C:\\private\\<NEOWEB SID>\\).";
+        text: "Kept on this phone only (C:\\private\\e0007008\\).";
         color: Theme.text-dim;
         font-size: 13 * Theme.dp;
         vertical-alignment: bottom;
@@ -529,10 +531,14 @@ export component LoginSheet inherits Sheet {
             }
         }
 
-        // B11: no secure store yet
+        // B11: off until the owner confirms the store
         Pill {
             text: "Save";
-            enabled: false;
+            enabled: root.can-save;
+            clicked => {
+                root.open = false;
+                root.answered(2);
+            }
         }
     }
 }

@@ -33,6 +33,10 @@
 //!   [`Command::AllowCert`] opens the site anyway (only when Settings allows it, B10). [`Command::SiteInfo`] asks for
 //!   the site's connection and certificate ([`Event::SiteInfo`]); [`Command::ClearSite`] clears its cookies and data.
 //!
+//! - **Logins (1.6, WB8e):** [`Command::Prefs`] carries Settings' JavaScript switch and cookie rule (sent at start and
+//!   on change; JavaScript applies from the next load). [`Event::Login`] has an id: Save password answers it with
+//!   [`Command::Answer`] `ok` (the engine stores the sign-in it holds), Never and Not now with `!ok`.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -45,7 +49,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 5, 0);
+pub const VERSION: (u8, u8, u16) = (1, 6, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one encoded event (URLs and titles are cut to fit).
@@ -191,6 +195,11 @@ pub enum Command {
     SiteInfo,
     /// Clear the shown page's site: its cookies and stored data (1.5).
     ClearSite,
+    /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party.
+    Prefs {
+        js: bool,
+        cookies: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,8 +323,10 @@ pub enum Event {
     ClipboardGet {
         id: u32,
     },
-    /// A form with a password was sent: NEOWEB offers Save password (br2-login-save) for the page's site.
+    /// A form with a password was sent: NEOWEB offers Save password (br2-login-save) for the page's site and answers
+    /// `id` with [`Command::Answer`] (1.6: `ok` saves it).
     Login {
+        id: u32,
         user: String,
     },
     /// A tab that isn't shown changed its address or title.
@@ -572,6 +583,7 @@ impl Command {
             Command::AllowCert => w.u8(27),
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
+            Command::Prefs { js, cookies } => w.u8(31).u8(*js as u8).u8(*cookies),
         }
         .0
     }
@@ -665,6 +677,10 @@ impl Command {
             27 => Command::AllowCert,
             28 => Command::SiteInfo,
             29 => Command::ClearSite,
+            31 => Command::Prefs {
+                js: r.bool()?,
+                cookies: r.u8()?,
+            },
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -755,7 +771,7 @@ impl Event {
             } => w.u8(9).u32(*id).u8(*multiple as u8).str(accept, 1024),
             Event::ClipboardSet(t) => w.u8(10).str(t, EVENT_STR_MAX),
             Event::ClipboardGet { id } => w.u8(11).u32(*id),
-            Event::Login { user } => w.u8(12).str(user, 256),
+            Event::Login { id, user } => w.u8(12).u32(*id).str(user, 256),
             Event::TabInfo { tab, url, title } => w
                 .u8(13)
                 .u32(*tab)
@@ -899,7 +915,10 @@ impl Event {
             },
             10 => Event::ClipboardSet(r.str()?),
             11 => Event::ClipboardGet { id: r.u32()? },
-            12 => Event::Login { user: r.str()? },
+            12 => Event::Login {
+                id: r.u32()?,
+                user: r.str()?,
+            },
             13 => Event::TabInfo {
                 tab: r.u32()?,
                 url: r.str()?,
@@ -1057,6 +1076,10 @@ mod tests {
             Command::AllowCert,
             Command::SiteInfo,
             Command::ClearSite,
+            Command::Prefs {
+                js: false,
+                cookies: 1,
+            },
         ];
         for c in all {
             assert_eq!(Command::decode(&c.encode()), Ok(c));
@@ -1119,6 +1142,7 @@ mod tests {
             Event::ClipboardSet("text".to_string()),
             Event::ClipboardGet { id: 9 },
             Event::Login {
+                id: 3,
                 user: "ava@example.org".to_string(),
             },
             Event::TabInfo {

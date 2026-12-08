@@ -152,11 +152,20 @@ impl Library {
     }
 
     /// The commands for the engine that carry the settings (at start and after a restart).
-    pub fn engine_settings(&self) -> [Command; 2] {
+    pub fn engine_settings(&self) -> [Command; 3] {
         [
             Command::DesktopSite(self.settings.desktop_site),
             Command::Zoom(u32::from(self.settings.text_size)),
+            self.prefs(),
         ]
+    }
+
+    /// The JavaScript switch and the cookie rule for the engine (1.6, WB8e).
+    fn prefs(&self) -> Command {
+        Command::Prefs {
+            js: self.settings.javascript,
+            cookies: self.settings.cookies as u8,
+        }
     }
 
     /// Put the library into the UI (the shown view's rows, the settings).
@@ -401,15 +410,18 @@ impl Library {
                 self.settings.desktop_site = i != 0;
                 out.push(Command::DesktopSite(i != 0));
             }
-            // shortcut: Servo 0.8 has no switch for script; the setting is kept for when it does
-            "set-js" => self.settings.javascript = i != 0,
-            // shortcut: kept for WB6's cookie policy (Servo 0.8 takes no third-party rule)
+            // the engine applies JavaScript from the next load, the cookie rule at once (the servo fork's prefs)
+            "set-js" => {
+                self.settings.javascript = i != 0;
+                out.push(self.prefs());
+            }
             "set-cookies" => {
                 self.settings.cookies = if i == 0 {
                     library::Cookies::AllowAll
                 } else {
                     library::Cookies::BlockThirdParty
-                }
+                };
+                out.push(self.prefs());
             }
             // B10: read by WB6's certificate errors
             "set-unsafe" => self.settings.allow_unsafe_certs = i != 0,
