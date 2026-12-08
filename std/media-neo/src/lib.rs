@@ -98,6 +98,7 @@ impl Backend for NeoBackend {
         _: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>> {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        log::warn!("media: player {n} created");
         let p = Arc::new(Mutex::new(NeoPlayer::new(
             n,
             sender,

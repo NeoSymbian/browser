@@ -476,6 +476,7 @@ impl Player for NeoPlayer {
     }
 
     fn mse_add_source_buffer(&self, id: u32, mime: &str) -> Result<(), PlayerError> {
+        log::warn!("media: MSE buffer {id}: {mime}");
         self.mse()?
             .add_buffer(id, mime)
             .map_err(PlayerError::Backend)

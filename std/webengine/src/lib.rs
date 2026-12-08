@@ -247,6 +247,8 @@ pub(crate) fn start_servo(
             .iter()
             .find(|p| std::path::Path::new(p).exists())
             .map(|p| (*p).to_owned()),
+        // a page thread's panic crashes that page (the UI's "Page crashed"), not the whole engine
+        hard_fail: false,
         ..Default::default()
     };
     // the media backend, before Servo is built (the fork's media-embedder feature installs none)
@@ -256,6 +258,22 @@ pub(crate) fn start_servo(
         .preferences(prefs)
         .event_loop_waker(Box::new(waker.clone()))
         .build();
+    // Servo's hook reports panics to the constellation without printing them: put them in the debug log first
+    let servo_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        println!("neowebe: panic in {}: {info}", thread.name().unwrap_or("?"));
+        servo_hook(info);
+    }));
+    // which thread calls exit() (P.I.P.S. runs atexit handlers there; the engine then dies "Killed <status>")
+    extern "C" fn at_exit() {
+        println!("neowebe: exit() on thread {}", std::thread::current().name().unwrap_or("?"));
+    }
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    // SAFETY: registers a plain function with the C library
+    unsafe { atexit(at_exit) };
     (servo, ctx)
 }
 
