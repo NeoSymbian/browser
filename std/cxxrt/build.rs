@@ -24,7 +24,8 @@ fn main() {
         .output()
         .unwrap();
     let lib = String::from_utf8(lib.stdout).unwrap().trim().to_string();
-    // ... and libsupc++'s RTTI classes (the vtables of class_type_info and si_class_type_info), for C++ built with
+    // ... and libsupc++'s RTTI classes (the vtables of class_type_info, si_class_type_info and vmi_class_type_info) and
+    // dynamic_cast, for C++ built with
     // RTTI (Servo's C and C++ dependencies)
     let members = [
         "tree.o",
@@ -33,6 +34,9 @@ fn main() {
         "class_type_info.o",
         "si_class_type_info.o",
         "tinfo.o",
+        // ICU (WB8a): dynamic_cast and the multiple-inheritance RTTI class
+        "dyncast.o",
+        "vmi_class_type_info.o",
     ];
     let ok = Command::new(bin.join("armv8-symbian-ar"))
         .arg("x")

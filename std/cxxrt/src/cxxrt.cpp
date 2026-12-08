@@ -3,6 +3,7 @@
 // P.I.P.S.'s pthreads (GCC for arm-none-eabi emits calls to both: function-local statics are thread-safe by default,
 // and thread_local uses emulated TLS), and libstdc++'s std::__throw_* helpers as fatal errors.
 #include <chrono>
+#include <new>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -249,6 +250,18 @@ __attribute__((constructor(101))) static void SeedStackGuard() {
 // the EXE's start-up code provides them too
 __attribute__((weak)) void* operator new[](std::size_t aSize) { return ::operator new(aSize); }
 __attribute__((weak)) void operator delete[](void* aPtr) noexcept { ::operator delete(aPtr); }
+
+// ---- what ICU (SpiderMonkey's Intl, WB8a) adds: std::nothrow and nothrow new (libsupc++'s new_opnt.o catches
+// bad_alloc, and nothing unwinds here; the plain operator new returns null on failure already), and typeid of a null
+// pointer (libsupc++'s throws)
+namespace std {
+__attribute__((weak)) extern const nothrow_t nothrow{};
+}
+__attribute__((weak)) void* operator new(std::size_t aSize, const std::nothrow_t&) noexcept { return ::operator new(aSize); }
+__attribute__((weak)) void* operator new[](std::size_t aSize, const std::nothrow_t&) noexcept {
+	return ::operator new(aSize);
+}
+extern "C" [[noreturn]] void __cxa_bad_typeid() { cxxrt_fatal("typeid of a null pointer (__cxa_bad_typeid)", nullptr); }
 
 // ---- the ARM EH personality routines the C++ code's unwind tables name (e32 has __aeabi_unwind_cpp_pr0): nothing
 // unwinds here (Rust panics abort, the C++ has no exceptions), and leaving them undefined would pull libgcc's
