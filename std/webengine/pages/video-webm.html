@@ -1,0 +1,12 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html><head><meta charset="utf-8"><title>Video: WebM</title><style>body{font-family:sans-serif;margin:16px;font-size:20px} video{width:100%;background:#000} button{font-size:20px;margin:4px;padding:8px 12px} pre{font-size:15px;white-space:pre-wrap}</style></head>
+<body><h1>WebM: VP9 + Opus</h1>
+<video id="v" src="clip.webm" loop playsinline></video>
+<script src="media.js"></script>
+<script>
+const v = document.getElementById("v");
+watch(v);
+types(v, ["video/webm", "video/webm; codecs=\"vp9, opus\"", "video/webm; codecs=\"vp8, vorbis\"",
+  "video/webm; codecs=\"vp09.00.10.08\"", "video/webm; codecs=\"av01.0.05M.08\""]);
+</script></body></html>

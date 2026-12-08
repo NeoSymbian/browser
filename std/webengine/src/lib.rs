@@ -218,6 +218,8 @@ pub(crate) fn start_servo(
         config_dir: Some(config_dir),
         ..Default::default()
     };
+    // the media backend, before Servo is built (the fork's media-embedder feature installs none)
+    media_neo::install();
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(prefs)

@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html><head><meta charset="utf-8"><title>Video: full screen</title><style>body{font-family:sans-serif;margin:16px;font-size:20px} video{width:100%;background:#000} button{font-size:20px;margin:4px;padding:8px 12px} pre{font-size:15px;white-space:pre-wrap}</style></head>
+<body><h1>Full screen</h1>
+<video id="v" src="clip.mp4" loop playsinline></video>
+<p><button id="fs">Full screen</button> <button id="exit">Exit</button></p>
+<script src="media.js"></script>
+<script>
+const v = document.getElementById("v");
+watch(v);
+document.getElementById("fs").onclick = () => {
+  if (!v.requestFullscreen) return say("no requestFullscreen");
+  v.requestFullscreen().then(() => say("full screen: on"), (e) => say(`requestFullscreen: ${e}`));
+};
+document.getElementById("exit").onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen().catch((e) => say(`exitFullscreen: ${e}`));
+};
+document.addEventListener("fullscreenchange", () => say(`fullscreenchange: ${document.fullscreenElement ? "on" : "off"}`));
+document.addEventListener("fullscreenerror", () => say("fullscreenerror"));
+</script></body></html>

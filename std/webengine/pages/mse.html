@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html><head><meta charset="utf-8"><title>Video: MSE</title><style>body{font-family:sans-serif;margin:16px;font-size:20px} video{width:100%;background:#000} button{font-size:20px;margin:4px;padding:8px 12px} pre{font-size:15px;white-space:pre-wrap}</style></head>
+<body><h1>MSE: fragmented MP4</h1>
+<p>The init segment, then each moof+mdat fragment, appended one after another with MediaSource.</p>
+<video id="v" playsinline></video>
+<script src="media.js"></script>
+<script src="clip-frag.js"></script>
+<script>
+const v = document.getElementById("v");
+watch(v);
+const TYPE = "video/mp4; codecs=\"avc1.4d400d, mp4a.40.2\"";
+types(v, [TYPE]);
+
+// ftyp+moov, then each moof with the boxes up to its mdat (the trailing mfra is left out)
+function segments(d) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < d.length;) {
+    const size = ((d[i] << 24) | (d[i + 1] << 16) | (d[i + 2] << 8) | d[i + 3]) >>> 0;
+    const type = String.fromCharCode(d[i + 4], d[i + 5], d[i + 6], d[i + 7]);
+    if ((type === "moof" || type === "mfra") && i > start) {
+      out.push(d.subarray(start, i));
+      start = i;
+    }
+    if (type === "mfra") return out;
+    i += size;
+  }
+  out.push(d.subarray(start));
+  return out;
+}
+
+if (!window.MediaSource) {
+  say("no MediaSource");
+} else {
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  ms.addEventListener("sourceopen", async () => {
+    say("sourceopen");
+    const sb = ms.addSourceBuffer(TYPE);
+    sb.addEventListener("error", () => say("SourceBuffer error"));
+    const bin = atob(CLIP_FRAG_MP4);
+    const d = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) d[i] = bin.charCodeAt(i);
+    const segs = segments(d);
+    for (const [i, s] of segs.entries()) {
+      sb.appendBuffer(s);
+      await new Promise((r) => sb.addEventListener("updateend", r, { once: true }));
+      const b = sb.buffered;
+      say(`appended ${i + 1}/${segs.length}: ${b.length ? b.start(0).toFixed(2) + "-" + b.end(b.length - 1).toFixed(2) : "none"}`);
+    }
+    ms.endOfStream();
+    say(`endOfStream, duration ${ms.duration}`);
+  });
+  ms.addEventListener("sourceended", () => say("sourceended"));
+}
+</script></body></html>
