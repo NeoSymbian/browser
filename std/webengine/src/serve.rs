@@ -673,12 +673,14 @@ fn input(webview: &WebView, d: &Delegate, cmd: Command) {
 }
 
 /// Run the engine server until the last client goes. Returns the exit reason.
-/// The calling thread's death ends the process (`User::SetCritical(EProcessCritical)`): if Servo's main thread dies,
-/// the IPC thread would otherwise keep the server alive and NEOWEB would wait on a page that never comes.
+/// The calling thread's death ends the process: if Servo's main thread dies, the IPC thread would otherwise keep the
+/// server alive and NEOWEB would wait on a page that never comes. Critical alone ends it only on a panic; permanent
+/// (what a main thread starts with, and what this used to clear) on any exit, so the engine's own return ends it too
+/// and Servo's threads can't keep it alive (WB7e: the engine lingered after "last client gone").
 fn process_critical() {
     const CURRENT_THREAD: u32 = 0xFFFF_8001; // KCurrentThreadHandle
     const CRITICAL_FLAGS: u32 = 0xF; // system/process permanent/critical (u32std.h)
-    const PROCESS_CRITICAL: u32 = 0x1; // KThreadFlagProcessCritical
+    const PROCESS_CRITICAL: u32 = 0x1 | 0x2; // KThreadFlagProcessCritical | KThreadFlagProcessPermanent
     // SAFETY: ThreadSetFlags(handle, clear, set) on the current thread, as euser's User::SetCritical calls it
     unsafe {
         e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_SET_FLAGS }>(
@@ -999,6 +1001,20 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         waker.wait(Duration::from_millis(20));
     }
     println!("neowebe: last client gone, exiting");
+    // Shut Servo down before the process ends, so its storage threads close the SQLite files. The WebViews hold Servo
+    // and our delegate holds them (a cycle): Servo's drop (the constellation's Exit, then waiting for its
+    // ShutdownComplete) only runs once the tabs are gone. A shutdown that hangs still ends the process.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        println!("neowebe: Servo's shutdown took over 5 s: exiting anyway");
+        std::process::exit(0);
+    });
+    let t0 = std::time::Instant::now();
+    delegate.tabs.borrow_mut().list.clear();
+    drop(user_content);
+    drop(delegate);
+    drop(servo);
+    println!("neowebe: Servo shut down in {} ms", t0.elapsed().as_millis());
     Ok(())
 }
 

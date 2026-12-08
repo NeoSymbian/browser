@@ -7,3 +7,7 @@ NETTEST.EXE    0xE0007005  libnettest.a       stack=0x100000 heap=0x4000000 libs
 CXXSMOKE.EXE   0xE0007007  libcxxsmoke.a      stack=0x100000 heap=0x4000000 libs=libc,libpthread,libm
 JSSHELL.EXE    0xE0007006  libjsshell.a       stack=0x800000 heap=0x8000000 libs=libc,libpthread,libm
 NEOGET.EXE     0xE0007009  libneoget.a        stack=0x100000 heap=0x1000000 libs=libc,libpthread,libm
+# The engine (docs apps/browser/wb4-servo.md) on C:, where an EXE gets only the capabilities named: sockets
+# (NetworkServices) and the media boost, HAL ENeoHalCpuBoost 0x4e29 (PowerMgmt, WB7). Its private folder, C:/Data,
+# the CPU pinning (kernel HAL 19) and its own thread flags need none.
+NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x20000000 libs=libc,libpthread,libm caps=NetworkServices,PowerMgmt
