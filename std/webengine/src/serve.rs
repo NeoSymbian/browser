@@ -24,8 +24,8 @@ use e32::server::{Message, Server, Service};
 use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
-    Command, DialogKind, Event, FrameHeader, Load, PageErrorKind, PressKind, Rect, SelectItem, SelectOp,
-    TouchKind, func,
+    Command, DialogKind, Event, FrameHeader, Load, MediaOp, PageErrorKind, PressKind, Rect, SelectItem,
+    SelectOp, TouchKind, func,
 };
 use servo::{
     AllowOrDenyRequest, ClipboardDelegate, CookieSource, MouseButton, MouseButtonAction, MouseButtonEvent,
@@ -449,7 +449,21 @@ impl WebViewDelegate for Delegate {
         }
     }
 
+    fn notify_fullscreen_state_changed(&self, view: WebView, on: bool) {
+        println!("neowebe: full screen {on}");
+        self.page(&view, Event::Fullscreen { on });
+    }
+
     fn show_console_message(&self, view: WebView, _: ConsoleLogLevel, message: String) {
+        // media.js (WB7c): the page's media for NEOWEB's controls and screen
+        if let Some(rest) = message.strip_prefix(neoweb_core::media::MARK) {
+            let title = view.page_title().unwrap_or_default();
+            let host = view.url().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            if let Some(m) = neoweb_core::media::report(rest, &title, &host) {
+                self.page(&view, Event::Media(m));
+            }
+            return;
+        }
         // our error pages (resources.rs), with this run's token: a site can't fake one
         if let Some(rest) = message
             .strip_prefix(crate::resources::ERROR_MARK)
@@ -777,6 +791,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let user_content = Rc::new(UserContentManager::new(&servo));
     user_content.add_script(Rc::new(UserScript::new(crate::logins::script(), None)));
     user_content.add_script(Rc::new(UserScript::new(HELPER_SCRIPT.into(), None)));
+    user_content.add_script(Rc::new(UserScript::new(MEDIA_SCRIPT.into(), None)));
     let mobile_agent = servo::pref!(user_agent);
     // Settings' text size, for every page (new ones too)
     let zoom = std::cell::Cell::new(1.0f32);
@@ -974,6 +989,14 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                                 data.clear_site_data(&sites, StorageType::all());
                             }
                         }
+                        Command::MediaOp { op: MediaOp::ExitFullscreen, .. } => view.exit_fullscreen(),
+                        Command::MediaOp { op, value } => view.evaluate_javascript(
+                            format!(
+                                "typeof __neoweb_media == 'function' && __neoweb_media({}, {value})",
+                                op as u8
+                            ),
+                            |_| {},
+                        ),
                         other => input(&view, &delegate, other),
                     }
                 }
@@ -1054,6 +1077,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 
 /// The page helper (helper.js): long-press, selection, find (WB5c).
 const HELPER_SCRIPT: &str = include_str!("helper.js");
+
+/// The media reporter (media.js): the page's media for full screen and the screen (WB7c).
+const MEDIA_SCRIPT: &str = include_str!("media.js");
 
 /// The user agent for Desktop site: a desktop Firefox's form, with Servo named.
 const DESKTOP_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Servo/0.8.0 Firefox/140.0";

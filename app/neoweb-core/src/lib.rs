@@ -10,6 +10,7 @@
 //! - [`library`]: bookmarks, history, downloads and settings, and their saved text (UI4);
 //! - [`owner`]: the order of Settings' owner work on the browser's data (D4);
 //! - [`passwords`]: the password store's format, kept by the engine (B11, WB8e);
+//! - [`media`]: the full-screen video controls' numbers (`br2-video`, WB7c);
 //! - [`safety`]: certificates and network errors for the safety pages (UI5);
 //! - [`Engine`] / [`FakeEngine`]: the stand-in used by the host tests.
 #![no_std]
@@ -20,6 +21,7 @@ pub mod chrome;
 pub mod controls;
 pub mod input;
 pub mod library;
+pub mod media;
 pub mod owner;
 pub mod passwords;
 pub mod safety;
@@ -44,6 +46,9 @@ pub struct LiveTab {
     pub crashed: bool,
     /// the page didn't load: NEOWEB shows its certificate error or No connection page (UI5), until the next load
     pub error: Option<PageError>,
+    /// the page is full screen; its media (WB7c), until the next load
+    pub fullscreen: bool,
+    pub media: Option<neoweb_proto::Media>,
 }
 
 /// What [`Event::PageError`] said.
@@ -65,6 +70,9 @@ impl LiveTab {
             Event::Load(phase) => {
                 if phase == neoweb_proto::Load::Started {
                     self.error = None;
+                    // a page that leaves while full screen doesn't say so
+                    self.fullscreen = false;
+                    self.media = None;
                 }
                 self.loading.update(phase)
             }
@@ -89,6 +97,8 @@ impl LiveTab {
                     },
                 })
             }
+            Event::Fullscreen { on } => self.fullscreen = on,
+            Event::Media(m) => self.media = Some(m),
             Event::Title(title) => self.title = title,
             Event::Url(url) => self.url = url,
             Event::History { back, forward } => {
@@ -97,6 +107,8 @@ impl LiveTab {
             }
             Event::Crashed(_) => {
                 self.crashed = true;
+                self.fullscreen = false;
+                self.media = None;
                 self.loading.stop();
                 self.back = false;
                 self.forward = false;
@@ -319,6 +331,23 @@ mod tests {
         assert!(tab.crashed && !tab.loading.active() && !tab.back && !tab.forward);
         assert_eq!(tab.url, "file:///c:/pages/a.html");
         assert_eq!(Header::of(&tab.url).security, Security::Local);
+    }
+
+    #[test]
+    fn media_ends_with_the_page() {
+        let mut tab = LiveTab::default();
+        tab.apply(Event::Fullscreen { on: true });
+        tab.apply(Event::Media(neoweb_proto::Media {
+            playing: true,
+            ..Default::default()
+        }));
+        assert!(tab.fullscreen && tab.media.as_ref().is_some_and(|m| m.playing));
+        tab.apply(Event::Load(Load::Started));
+        assert!(!tab.fullscreen && tab.media.is_none());
+        tab.apply(Event::Fullscreen { on: true });
+        tab.apply(Event::Media(Default::default()));
+        tab.apply(Event::Crashed("engine terminated".into()));
+        assert!(!tab.fullscreen && tab.media.is_none());
     }
 
     #[test]

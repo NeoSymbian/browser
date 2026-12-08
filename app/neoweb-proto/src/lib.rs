@@ -37,6 +37,10 @@
 //!   on change; JavaScript applies from the next load). [`Event::Login`] has an id: Save password answers it with
 //!   [`Command::Answer`] `ok` (the engine stores the sign-in it holds), Never and Not now with `!ok`.
 //!
+//! - **Media (1.6, WB7c):** the shown page's media reports [`Event::Media`] (NEOWEB keeps the screen on while it plays)
+//!   and its full screen [`Event::Fullscreen`]; NEOWEB draws `br2-video`'s controls over it and answers with
+//!   [`Command::MediaOp`]. A hidden NEOWEB pauses the media.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -200,6 +204,37 @@ pub enum Command {
         js: bool,
         cookies: u8,
     },
+    /// The shown page's media (1.6): `value` is the seek position in ms or the volume 0–100.
+    MediaOp {
+        op: MediaOp,
+        value: u32,
+    },
+}
+
+/// What [`Command::MediaOp`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaOp {
+    Play = 0,
+    Pause = 1,
+    Seek = 2,
+    Volume = 3,
+    ExitFullscreen = 4,
+}
+
+/// The shown page's media element (the full-screen one, else the one playing or last played), [`Event::Media`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    /// the page's title and site
+    pub title: String,
+    pub domain: String,
+    pub pos_ms: u32,
+    /// 0 = live or not known yet
+    pub dur_ms: u32,
+    /// the end of the buffered range
+    pub buffered_ms: u32,
+    pub playing: bool,
+    /// 0–100 (0 when muted)
+    pub volume: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +426,12 @@ pub enum Event {
         cookies: u32,
         error: String,
     },
+    /// The page went full screen or left it (1.6).
+    Fullscreen {
+        on: bool,
+    },
+    /// The page's media changed (1.6): sent on play, pause, seek, volume, and about once a second while it plays.
+    Media(Media),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +624,7 @@ impl Command {
             Command::AllowCert => w.u8(27),
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
+            Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
             Command::Prefs { js, cookies } => w.u8(31).u8(*js as u8).u8(*cookies),
         }
         .0
@@ -677,6 +719,17 @@ impl Command {
             27 => Command::AllowCert,
             28 => Command::SiteInfo,
             29 => Command::ClearSite,
+            30 => Command::MediaOp {
+                op: match r.u8()? {
+                    0 => MediaOp::Play,
+                    1 => MediaOp::Pause,
+                    2 => MediaOp::Seek,
+                    3 => MediaOp::Volume,
+                    4 => MediaOp::ExitFullscreen,
+                    _ => return Err(BadMessage),
+                },
+                value: r.u32()?,
+            },
             31 => Command::Prefs {
                 js: r.bool()?,
                 cookies: r.u8()?,
@@ -848,6 +901,16 @@ impl Event {
                 .str(valid_until, 64)
                 .u32(*cookies)
                 .str(error, 512),
+            Event::Fullscreen { on } => w.u8(21).u8(*on as u8),
+            Event::Media(m) => w
+                .u8(22)
+                .str(&m.title, 512)
+                .str(&m.domain, 256)
+                .u32(m.pos_ms)
+                .u32(m.dur_ms)
+                .u32(m.buffered_ms)
+                .u8(m.playing as u8)
+                .u8(m.volume),
         }
         .0
     }
@@ -985,6 +1048,16 @@ impl Event {
                 cookies: r.u32()?,
                 error: r.str()?,
             },
+            21 => Event::Fullscreen { on: r.bool()? },
+            22 => Event::Media(Media {
+                title: r.str()?,
+                domain: r.str()?,
+                pos_ms: r.u32()?,
+                dur_ms: r.u32()?,
+                buffered_ms: r.u32()?,
+                playing: r.bool()?,
+                volume: r.u8()?,
+            }),
             _ => return Err(BadMessage),
         };
         r.end(e)
@@ -1079,6 +1152,14 @@ mod tests {
             Command::Prefs {
                 js: false,
                 cookies: 1,
+            },
+            Command::MediaOp {
+                op: MediaOp::Seek,
+                value: 84_000,
+            },
+            Command::MediaOp {
+                op: MediaOp::ExitFullscreen,
+                value: 0,
             },
         ];
         for c in all {
@@ -1192,6 +1273,16 @@ mod tests {
                 cookies: 3,
                 error: String::new(),
             },
+            Event::Fullscreen { on: true },
+            Event::Media(Media {
+                title: "EKA2 boots on the Pixel 3a XL".to_string(),
+                domain: "video.example.org".to_string(),
+                pos_ms: 84_000,
+                dur_ms: 222_000,
+                buffered_ms: 137_640,
+                playing: true,
+                volume: 80,
+            }),
         ];
         for e in all {
             assert_eq!(Event::decode(&e.encode()), Ok(e));
@@ -1253,6 +1344,8 @@ mod tests {
         ); // buffer 2
         // not UTF-8
         assert_eq!(Event::decode(&[3, 2, 0, 0, 0, 0xff, 0xfe]), Err(BadMessage));
+        // MediaOp 5
+        assert_eq!(Command::decode(&[30, 5, 0, 0, 0, 0]), Err(BadMessage));
         // a huge count
         assert_eq!(
             Command::decode(&[13, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
