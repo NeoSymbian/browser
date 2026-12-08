@@ -38,8 +38,10 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 e32::main!(main);
 
 /// The pages other apps open NEOWEB on (the shell's `OPEN`): the Downloads view (a download's shade entry) and a
-/// Wi-Fi login page (neoui wifi.rs, UI5; the argument is `<url>\n<network name>`).
+/// Wi-Fi login page (neoui wifi.rs, UI5; the argument is `<url>\n<network name>`), and the browser's Settings (Settings →
+/// Apps → Browser → Open app settings, neoui apps.rs; WB8e).
 const PAGE_DOWNLOADS: u16 = 3;
+const PAGE_SETTINGS: u16 = 4;
 const PAGE_PORTAL: u16 = 5;
 
 fn main() -> i32 {
@@ -104,8 +106,9 @@ struct Model {
     control: Control,
     query: Option<u32>,
     picking: Option<u32>,
-    /// the site a Save password offer names
+    /// the site a Save password offer names, and the engine's id for it (answered once, 1.6)
     offer_site: String,
+    offer_id: Option<u32>,
     /// uploads picked (each in its own folder: two files of one name stay apart)
     picks: u32,
     /// sites the user said Never to (Save password)
@@ -663,10 +666,18 @@ impl Model {
                     });
                 }
             }
-            "login" if i == 0 => {
+            // 0 Never, 1 Not now, 2 Save (B11: only with the store enabled); the engine drops the password unless saved
+            "login" => {
                 let site = core::mem::take(&mut self.offer_site);
-                if !self.never_save.contains(&site) {
+                if i == 0 && !self.never_save.contains(&site) {
                     self.never_save.push(site);
+                }
+                if let Some(id) = self.offer_id.take() {
+                    return Some(Command::Answer {
+                        id,
+                        ok: i == 2 && neoweb_core::passwords::PASSWORDS_ENABLED,
+                        text: String::new(),
+                    });
                 }
             }
             "upload-cancel" => {
@@ -803,11 +814,13 @@ impl Model {
                     let _ = app.note("Too long to copy", "");
                 }
             }
-            Event::Login { user } => {
-                // B11: no secure store yet, so the sheet only says it; Never is remembered for this run. Not over
-                // another sheet, whose request would lose its answer (review #5); Never takes the site shown (#12).
+            Event::Login { id, user } => {
+                // B11: Save only once the store is enabled (passwords::PASSWORDS_ENABLED); Never is remembered for
+                // this run. Not over another sheet, whose request would lose its answer (review #5); Never takes the
+                // site shown (#12). An offer not shown is never answered: the engine keeps only the latest one.
                 if !self.never_save.contains(&site) && !ui.get_sheet_open() {
                     self.offer_site = site.clone();
+                    self.offer_id = Some(id);
                     s.set_sheet_site(site.as_str().into());
                     s.set_sheet_text(user.as_str().into());
                     ui.invoke_show_sheet(4);
@@ -1274,6 +1287,8 @@ fn run() -> Result<(), i32> {
         })
         .collect();
     ui.global::<BrowserState>().set_shortcuts(model(tiles));
+    ui.global::<BrowserState>()
+        .set_login_can_save(neoweb_core::passwords::PASSWORDS_ENABLED);
     let mut m = Model::default();
     m.lib = library::Library::load();
     m.desktop = m.lib.settings.desktop_site;
@@ -1372,9 +1387,9 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         AppEvent::Open {
-                            page: PAGE_DOWNLOADS,
+                            page: page @ (PAGE_DOWNLOADS | PAGE_SETTINGS),
                         } => {
-                            ui.invoke_show_library(3);
+                            ui.invoke_show_library(i32::from(page));
                             m.lib.show(&ui);
                         }
                         AppEvent::Answer { i } => {

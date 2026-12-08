@@ -46,14 +46,14 @@ fn unescape(s: &str) -> String {
 }
 
 /// One record: its fields joined by tabs, escaped, and a newline.
-fn line(out: &mut String, fields: &[&str]) {
+pub(crate) fn line(out: &mut String, fields: &[&str]) {
     let escaped: Vec<String> = fields.iter().map(|f| escape(f)).collect();
     out.push_str(&escaped.join("\t"));
     out.push('\n');
 }
 
 /// The records of a text: each line's fields, unescaped.
-fn records(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+pub(crate) fn records(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     text.lines()
         .filter(|l| !l.is_empty())
         .map(|l| l.split('\t').map(unescape).collect())

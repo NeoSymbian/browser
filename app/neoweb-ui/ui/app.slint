@@ -39,7 +39,7 @@ export struct ShortcutTile {
 // header), "shortcut" i, "recent" i, "edit-shortcuts" (the start page), "edited" and "go" (typing, Enter in edit mode), "cancel-edit",
 // "suggestion" i, "scroll" dp (the page's offset from its top), "tick" (every 100 ms while loading); the sheets (WB5a):
 // "prompt" 1 OK / 0 Cancel, "select" i (a row), "select-done", "select-cancel", "upload" i (0 Photos, 1 Files,
-// 2 Memory card, 10 + n a recent file), "upload-cancel", "login" 0 Never / 1 Not now; UI2 (WB5c): "tab" i (open it),
+// 2 Memory card, 10 + n a recent file), "upload-cancel", "login" 0 Never / 1 Not now / 2 Save; UI2 (WB5c): "tab" i (open it),
 // "tab-close" i, "new-tab", "tabs-options", "tabs-back" (Back closed Opened pages), "option" i (the Options panel:
 // 0 New tab, 1 Find in page, 2 Share, 3 Copy link, 4 Desktop site, 5 Bookmarks, 6 History, 7 Downloads, 8 Settings),
 // "link" i (0 Open in new tab, 1 Copy link, 2 Download link, 3 Share), "link-cancel", "selection" i (0 Copy,
@@ -80,6 +80,8 @@ export global BrowserState {
     // the sheets' contents; BrowserApp.show-sheet opens one
     in property <string> sheet-site;
     in property <string> sheet-text;
+    // br2-login-save: Save password's Save works (the store is enabled, B11)
+    in property <bool> login-can-save;
     in-out property <string> sheet-value;
     in property <[SelectRow]> select-rows;
     in property <bool> select-multiple;
@@ -900,6 +902,7 @@ export component BrowserApp inherits Window {
     login := LoginSheet {
         site: BrowserState.sheet-site;
         user: BrowserState.sheet-text;
+        can-save: BrowserState.login-can-save;
         answered(i) => {
             BrowserState.act("login", i);
         }
