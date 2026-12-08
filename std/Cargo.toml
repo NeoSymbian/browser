@@ -3,7 +3,7 @@
 # NeoSymbian/libc forks. Build with the `neosymbian` toolchain (tools/neosymbian-toolchain.sh) and `cargo sym`.
 [workspace]
 resolver = "3"
-members = ["stdtest", "mixtest", "nettest", "neoget", "symbian-cc", "cxxrt", "cxxsmoke", "jsshell", "webengine"]
+members = ["stdtest", "mixtest", "nettest", "neoget", "symbian-cc", "cxxrt", "cxxsmoke", "jsshell", "webengine", "media-neo"]
 
 [workspace.package]
 edition = "2024"
@@ -44,3 +44,7 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
+
+# media-neo's host tests play VP9 in real time: the decoder unoptimized is ~5x too slow
+[profile.dev.package.rusty_vp9]
+opt-level = 3
