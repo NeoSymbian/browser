@@ -721,10 +721,15 @@ export component BrowserApp inherits Window {
     // every letter the kit's translations (hy, ru) and typed text may hold, baked in
     Alphabets { }
     // neoapp sizes the window in surface pixels. Use the same bounds for the image, Resize and page touches.
-    out property <int> page-top-px: BrowserState.fullscreen ? 0 : round((Theme.header-h + (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px);
+    // B02 (WB9b): the page's top row on the surface: under the header while it shows, at 0 while reading
+    out property <int> page-top-px: BrowserState.fullscreen ? 0 : round(((BrowserState.chrome-shown ? Theme.header-h : 0) + (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px);
     out property <int> page-width-px: round(root.width / 1px);
-    // br2-form: with the keyboard up the page ends at the keyboard (679 − 48 − 276 = 355 dp), over the footer
-    out property <int> page-height-px: BrowserState.fullscreen ? round(root.height / 1px) : max(0, round((root.height - (BrowserState.keyboard-px > 0 ? BrowserState.keyboard-px * 1px : Theme.footer-h)) / 1px) - page-top-px);
+    // the page rows on screen: to the footer while it shows, else the bottom; br2-form: with the keyboard up the page
+    // ends at the keyboard (679 − 48 − 276 = 355 dp), over the footer
+    out property <int> page-height-px: BrowserState.fullscreen ? round(root.height / 1px) : max(0, round((root.height - (BrowserState.keyboard-px > 0 ? BrowserState.keyboard-px * 1px : BrowserState.chrome-shown ? Theme.footer-h : 0)) / 1px) - page-top-px);
+    // the engine's page height (Resize): the whole body, so hiding the chrome only moves the page (a resize relays the
+    // page out: 260–560 ms); while the chrome shows, its bottom rows are under the footer. With the keyboard: as shown.
+    out property <int> page-layout-px: BrowserState.fullscreen || BrowserState.keyboard-px > 0 ? page-height-px : max(0, round((root.height - (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px));
     if BrowserState.editing: Suggestions {
         y: Theme.header-h;
         height: root.height - Theme.header-h;
@@ -737,6 +742,7 @@ export component BrowserApp inherits Window {
         clip: true;
         if BrowserState.page == 0: StartPage { }
         if BrowserState.page == 4: WebPage {
+            height: root.page-layout-px * 1px;
             source: BrowserState.frame;
         }
         if BrowserState.page == 5: CrashedPage {

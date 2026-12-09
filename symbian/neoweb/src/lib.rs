@@ -22,6 +22,7 @@ use e32::sys::TPtr8;
 use engine::{Connection, Update};
 use neoapp::{App, AppEvent, Page, Query};
 use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
+use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
 use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
@@ -110,6 +111,9 @@ struct Model {
     /// WB7c's direct path: the engine holds NEOWEB's surface and draws the playing video into it
     surface: bool,
     fingers: Fingers,
+    /// B02 (WB9b): the chrome hides while reading, driven by the page drags of `page_drag` (finger, its last surface y)
+    chrome: ChromeScroll,
+    page_drag: Option<(u8, i32)>,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -227,6 +231,7 @@ impl Model {
             ..LiveTab::default()
         };
         self.showing_web = !t.url.is_empty() && t.url != START;
+        self.chrome.show(0.0);
         self.selection.clear();
         self.finding = false;
         self.end_edit(ui);
@@ -1047,6 +1052,9 @@ impl Model {
 
     fn apply(&mut self, event: Event) {
         let visit = matches!(event, Event::Url(_) | Event::Title(_));
+        if matches!(event, Event::Load(neoweb_proto::Load::Started)) {
+            self.chrome.show(0.0);
+        }
         self.live.apply(event);
         if visit && let Some(tab) = self.tabs.current {
             self.tabs.info(tab, &self.live.url, &self.live.title);
@@ -1082,6 +1090,7 @@ impl Model {
         let InputEvent::Touch { id, x, y, phase } = input else {
             return None;
         };
+        let surface_y = y;
         // full screen (WB7c): the video's controls take every touch; another element gets them turned back from
         // landscape (neoapp's dispatch_touch) and at the engine's half size (resize)
         let (x, y) = if self.showing_web && self.live.fullscreen {
@@ -1155,18 +1164,53 @@ impl Model {
                 self.press = None;
             }
         }
-        self.fingers
-            .route(id, phase, in_page)
-            .then(|| Command::Touch {
-                kind: match phase {
-                    TouchPhase::Down => TouchKind::Down,
-                    TouchPhase::Move => TouchKind::Move,
-                    TouchPhase::Up => TouchKind::Up,
-                },
-                id: id.into(),
-                x,
-                y,
-            })
+        let to_page = self.fingers.route(id, phase, in_page);
+        if to_page && !self.live.fullscreen {
+            self.dragged(ui, id, phase, surface_y);
+        }
+        to_page.then(|| Command::Touch {
+            kind: match phase {
+                TouchPhase::Down => TouchKind::Down,
+                TouchPhase::Move => TouchKind::Move,
+                TouchPhase::Up => TouchKind::Up,
+            },
+            id: id.into(),
+            x,
+            y,
+        })
+    }
+
+    /// One finger dragging the page moves the chrome (a second finger, a pinch, stops it until the next press). Surface
+    /// y, not the page's: the page moves when the chrome hides.
+    fn dragged(&mut self, ui: &BrowserApp, id: u8, phase: TouchPhase, y: i32) {
+        match (phase, self.page_drag) {
+            (TouchPhase::Down, None) => self.page_drag = Some((id, y)),
+            (TouchPhase::Down, Some(_)) => self.page_drag = None,
+            (TouchPhase::Move, Some((d, last))) if d == id => {
+                self.page_drag = Some((id, y));
+                self.chrome
+                    .dragged((last - y) as f32 / ui.global::<Theme>().get_dp());
+            }
+            (TouchPhase::Up, Some((d, _))) if d == id => self.page_drag = None,
+            _ => {}
+        }
+    }
+
+    /// B02: the chrome shows while anything but reading goes on, and scrolling starts a run afresh after it.
+    fn settle_chrome(&mut self, ui: &BrowserApp) {
+        let busy = !self.showing_web
+            || self.editing
+            || self.finding
+            || self.page_keys > 0
+            || !self.selection.is_empty()
+            || self.live.loading.active()
+            || self.live.crashed
+            || self.live.error.is_some()
+            || self.captive.is_some()
+            || ui.get_sheet_open();
+        if busy {
+            self.chrome.show(self.chrome.offset());
+        }
     }
 
     /// Put the model into the UI.
@@ -1256,8 +1300,7 @@ impl Model {
         s.set_loading(self.showing_web && self.live.loading.active());
         s.set_progress(self.live.loading.progress());
         s.set_editing(self.editing);
-        // shortcut: the chrome stays shown on live pages (no scroll offset from the engine yet); WB5
-        s.set_chrome_shown(true);
+        s.set_chrome_shown(self.chrome.shown());
         let urls = self.visited.iter().map(|(_, u)| u.as_str());
         let recents: Vec<SharedString> = start::recent(urls)
             .into_iter()
@@ -1824,6 +1867,7 @@ fn run() -> Result<(), i32> {
                 dprintln!("neoweb: note {} {:?}", note, r);
             }
             m.lib.save();
+            m.settle_chrome(&ui);
             m.show(&ui);
             sync(&app, &ui, &mut m, &mut shown)?;
             // the page area changed (the keyboard came or went): tell the engine once
@@ -1891,7 +1935,7 @@ fn resize(app: &App, ui: &BrowserApp) -> Command {
     };
     Command::Resize {
         w: ui.get_page_width_px() as u32 / half,
-        h: ui.get_page_height_px() as u32 / half,
+        h: ui.get_page_layout_px() as u32 / half,
         dpr_milli: (app.dp * 1000.0 / half as f32 + 0.5) as u32,
     }
 }
