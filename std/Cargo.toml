@@ -35,8 +35,8 @@ swgl = { git = "https://github.com/NeoSymbian/webrender", branch = "wb7-int" }
 glsl-to-cxx = { git = "https://github.com/NeoSymbian/webrender", branch = "wb7-int" }
 webrender_build = { git = "https://github.com/NeoSymbian/webrender", branch = "wb7-int" }
 # Servo asks for mozjs =0.26.13 from crates.io: the NeoSymbian/mozjs fork (WB3; Intl since WB8a), as jsshell pins it
-mozjs = { git = "https://github.com/NeoSymbian/mozjs", rev = "dcaf050e6e283fbc34379c06879d21b11d0b0aa3" }
-mozjs_sys = { git = "https://github.com/NeoSymbian/mozjs", rev = "dcaf050e6e283fbc34379c06879d21b11d0b0aa3" }
+mozjs = { git = "https://github.com/NeoSymbian/mozjs", rev = "3a23d16c57d726f3fadda4a57bb79bb959b2ed56" }
+mozjs_sys = { git = "https://github.com/NeoSymbian/mozjs", rev = "3a23d16c57d726f3fadda4a57bb79bb959b2ed56" }
 
 [profile.release]
 panic = "abort"
