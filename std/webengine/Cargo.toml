@@ -39,3 +39,7 @@ surfman = { version = "0.14", default-features = false }
 # getrandom for every version in the graph, over the kernel's secure RNG (src/random.rs)
 getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 getrandom03 = { package = "getrandom", version = "0.3" }
+
+[features]
+# WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); used only when JIT_FLAG exists
+jit = ["servo/js_jit"]
