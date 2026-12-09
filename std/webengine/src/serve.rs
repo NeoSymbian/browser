@@ -247,6 +247,8 @@ struct Controls {
     open: Vec<(u32, Option<EmbedderControlId>, Pending)>,
     /// The focused field's input method while it has the keyboard.
     ime: Option<EmbedderControlId>,
+    /// An editing host (contenteditable) has the keyboard (WB9c, helper.js's `neoweb:edit`).
+    editable: bool,
     /// Ctrl (0x11) came from the keyboard's edit bar: the next key goes with it.
     ctrl: bool,
 }
@@ -266,6 +268,8 @@ impl Controls {
 
 /// The start of the console line helper.js writes for a download link.
 const DOWNLOAD_MARK: &str = "neoweb:download ";
+/// helper.js's line for an editing host: ` 1` tapped (it wants the keyboard), ` 0` left (WB9c).
+const EDIT_MARK: &str = "neoweb:edit ";
 
 /// Our error page's console line after the token: ` cert|net <base64 certificate or -> <reason>` (UI5).
 fn page_error(view: &WebView, line: &str) -> Option<Event> {
@@ -339,6 +343,8 @@ impl WebViewDelegate for Delegate {
         // WB8d's measure: `neowebe: load Complete MS URL`, MS from Started (the time NEOWEB shows the page loading)
         let mut started = self.load_started.borrow_mut();
         if matches!(status, LoadStatus::Started) {
+            // a page that goes takes its editing host's focus with it (WB9c)
+            self.controls.borrow_mut().editable = false;
             started.insert(view.id(), std::time::Instant::now());
         } else if let Some(t) = started.get(&view.id()) {
             let url = view.url().map(|u| u.to_string()).unwrap_or_default();
@@ -502,6 +508,10 @@ impl WebViewDelegate for Delegate {
         c.open.retain(|(_, ctl, _)| *ctl != Some(id));
         if c.ime == Some(id) {
             c.ime = None;
+            // a field left for an editing host keeps the keyboard (their events can come in either order)
+            if c.editable {
+                return;
+            }
             drop(c);
             self.post(self.tab(&view), Event::Keyboard { mode: 0 });
         }
@@ -516,6 +526,23 @@ impl WebViewDelegate for Delegate {
     }
 
     fn show_console_message(&self, view: WebView, _: ConsoleLogLevel, message: String) {
+        // an editing host's keyboard (WB9c): only right after a touch, as a field's needs the user's activation
+        if let Some(on) = message.strip_prefix(EDIT_MARK) {
+            let on = on == "1";
+            if on && !LAST_TAP.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
+            let mut c = self.controls.borrow_mut();
+            c.editable = on;
+            // leaving it for a field keeps the field's keyboard
+            let post = on || c.ime.is_none();
+            drop(c);
+            if post {
+                println!("neowebe: editing host keyboard {on}");
+                self.post(self.tab(&view), Event::Keyboard { mode: on as u8 });
+            }
+            return;
+        }
         // media.js (WB7c): the page's media for NEOWEB's controls and screen
         if let Some(rest) = message.strip_prefix(neoweb_core::media::MARK) {
             let title = view.page_title().unwrap_or_default();
@@ -768,7 +795,9 @@ fn input(webview: &WebView, d: &Delegate, cmd: Command) {
         Command::Key { code, down: true } => key(webview, &d.controls, code),
         Command::Text(t) => t.chars().for_each(|ch| key(webview, &d.controls, ch.into())),
         Command::ImeDismissed => {
-            d.controls.borrow_mut().ime = None;
+            let mut c = d.controls.borrow_mut();
+            (c.ime, c.editable) = (None, false);
+            drop(c);
             webview.notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
         }
         other => answer(d, other),
@@ -900,6 +929,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             (false, None) => return,
         }
+        delegate.controls.borrow_mut().editable = false;
         let events = delegate.tabs.borrow_mut().show(tab);
         for e in events {
             delegate.post(tab, e);

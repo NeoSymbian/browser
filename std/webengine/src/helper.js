@@ -74,6 +74,11 @@
     }
   }, true);
 
+  // WB9c: an editing host (contenteditable) takes the keyboard as a field does: a tap in one asks NEOWEBE for
+  // NEOWEB's keyboard, its blur gives it back (Servo shows an input method for <input> and <textarea> only)
+  addEventListener('click', e => { if (e.target.isContentEditable) console.log('neoweb:edit 1'); }, true);
+  addEventListener('blur', e => { if (e.target.isContentEditable) console.log('neoweb:edit 0'); }, true);
+
   window.__neoweb = {
     // a long-press at (x, y): a link's [1, title, url, top], an image's [2, alt, src, top], or a word selected
     // ([3, ...ends]), else [0]
