@@ -1549,7 +1549,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "e32"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/e32-rs?rev=206b6c28cf49ef2f6e746580df97f05921500c35#206b6c28cf49ef2f6e746580df97f05921500c35"
+source = "git+https://github.com/NeoSymbian/e32-rs?rev=7fed399ca953fc0337de77926acf217322cab0a1#7fed399ca953fc0337de77926acf217322cab0a1"
 dependencies = [
  "e32-sys",
  "linked_list_allocator",
@@ -1558,7 +1558,7 @@ dependencies = [
 [[package]]
 name = "e32-sys"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/e32-rs?rev=206b6c28cf49ef2f6e746580df97f05921500c35#206b6c28cf49ef2f6e746580df97f05921500c35"
+source = "git+https://github.com/NeoSymbian/e32-rs?rev=7fed399ca953fc0337de77926acf217322cab0a1#7fed399ca953fc0337de77926acf217322cab0a1"
 
 [[package]]
 name = "ecdsa"
@@ -3622,6 +3622,7 @@ dependencies = [
  "neo-format-archive",
  "neo-format-media",
  "neoaudio",
+ "rust_h264",
  "servo-base",
  "servo-media",
  "servo-media-audio",
@@ -3986,7 +3987,7 @@ dependencies = [
 [[package]]
 name = "neoaudio"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/neohw?rev=231a7a14967604bfa173ecbb72c25bb4f6cbd15b#231a7a14967604bfa173ecbb72c25bb4f6cbd15b"
+source = "git+https://github.com/NeoSymbian/neohw?rev=be83269624061f7be7be6c4d6d1d1c6335b04edf#be83269624061f7be7be6c4d6d1d1c6335b04edf"
 
 [[package]]
 name = "neoget"

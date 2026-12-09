@@ -164,6 +164,8 @@ export global BrowserState {
     in property <float> video-played;
     in property <float> video-buffered;
     in property <bool> video-live;
+    /// br2-video's controls show (a tap brings them, 3 s of play hides them): NEOWEB's direct path waits for hidden.
+    in-out property <bool> video-controls: true;
     callback act(string, int);
 }
 
@@ -770,6 +772,7 @@ export component BrowserApp inherits Window {
         played: BrowserState.video-played;
         buffered: BrowserState.video-buffered;
         live: BrowserState.video-live;
+        shown <=> BrowserState.video-controls;
         act(op) => {
             BrowserState.act("video", op);
         }

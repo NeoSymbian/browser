@@ -107,6 +107,8 @@ struct Model {
     shortcut_rows: Rc<VecModel<ShortcutTile>>,
     /// the clipboard's text when the address bar opened: Paste and go, the first suggestion
     clip: Option<String>,
+    /// WB7c's direct path: the engine holds NEOWEB's surface and draws the playing video into it
+    surface: bool,
     fingers: Fingers,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
@@ -1291,6 +1293,9 @@ impl Model {
         // br2-video (WB7c): full screen, and the controls once the page reports its media
         let full = self.showing_web && self.live.fullscreen;
         s.set_fullscreen(full);
+        if !full {
+            s.set_video_controls(true); // the next full screen starts with them
+        }
         let video = self.live.media.as_ref().filter(|_| full);
         s.set_video_media(video.is_some());
         if let Some(v) = video {
@@ -1698,6 +1703,18 @@ fn run() -> Result<(), i32> {
                             }
                             connection.send(Command::FrameShown { seq })
                         }
+                        // WB7c's direct path: a picture is in the surface; show it, then the engine may write again
+                        Update::Event(Event::VideoFrame { seq }) => {
+                            if m.surface {
+                                let _ = app.damage(neoui_proto::Rect::new(
+                                    0,
+                                    0,
+                                    app.width as u32,
+                                    app.height() as u32,
+                                ));
+                            }
+                            connection.send(Command::VideoShown { seq })
+                        }
                         Update::Event(Event::Crashed(reason)) => {
                             dprintln!("neoweb: page crashed {}", reason);
                             connection = Connection::Offline;
@@ -1813,6 +1830,20 @@ fn run() -> Result<(), i32> {
             let size = resize(&app, &ui);
             if m.sent.as_ref() != Some(&size) && connection.send(size.clone()).is_ok() {
                 m.sent = Some(size);
+            }
+            // WB7c's direct path: while the controls are hidden, the playing full-screen video draws straight into the
+            // surface (shortcut: the controls' own 3 s timer hides them, seen at the next event, about a second later)
+            let want = m.playing()
+                && m.live.fullscreen
+                && !ui.global::<BrowserState>().get_video_controls();
+            if want != m.surface {
+                let target = app
+                    .surface_handle()
+                    .map(|h| (h, app.width as i32, app.height() as i32, 1));
+                let target = if want { target } else { None };
+                if (!want || target.is_some()) && connection.surface(target).is_ok() {
+                    m.surface = want;
+                }
             }
             let t = e32::time::fast_counter();
             app.redraw()?;

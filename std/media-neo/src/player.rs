@@ -676,11 +676,13 @@ fn video_thread(s: Arc<Shared>) {
     let mut dec: Option<(Arc<Track>, Box<dyn video::VideoDecode>)> = None;
     let mut frames: VecDeque<video::Frame> = VecDeque::new();
     let mut out = Vec::new();
-    let mut scratch = Vec::new();
     let mut convert = Recent::default();
     let (mut preroll, mut ended, mut skip_to_key) = (true, false, false);
     let mut shown: Option<Instant> = None;
     let mut dropped = 0u32;
+    // WB7d: while pictures come late, H.264 pictures nothing refers to aren't decoded (video-sync.md step 3)
+    let mut late = false;
+    let mut stats = SyncStats::default();
     loop {
         let (g, t, playing) = {
             let c = s.ctl();
@@ -709,8 +711,12 @@ fn video_thread(s: Arc<Shared>) {
                         continue;
                     }
                     skip_to_key = false;
+                    if late && c.track.codec == av::Codec::H264 && disposable(&c.p.data) {
+                        stats.skipped += 1;
+                        continue;
+                    }
                     if dec.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &c.track)) {
-                        match video::decoder(&c.track) {
+                        match crate::h264::decoder(&c.track) {
                             Ok(d) => dec = Some((c.track.clone(), d)),
                             Err(e) => {
                                 s.error(format!("can't decode {}: {e:?}", c.track.codec.name()));
@@ -745,7 +751,7 @@ fn video_thread(s: Arc<Shared>) {
             continue;
         }
         if preroll {
-            present(&s, f, &mut scratch, &mut convert);
+            present(&s, f, &mut convert);
             frames.pop_front();
             (preroll, shown) = (false, Some(Instant::now()));
             s.ready(Kind::Video, epoch);
@@ -761,18 +767,24 @@ fn video_thread(s: Arc<Shared>) {
                     continue;
                 }
                 Verdict::Show => {
-                    present(&s, f, &mut scratch, &mut convert);
+                    present(&s, f, &mut convert);
                     frames.pop_front();
                     shown = Some(Instant::now());
+                    late = false;
+                    stats.shown(early);
                 }
                 Verdict::Drop => {
                     frames.pop_front();
                     dropped += 1;
+                    late = true;
+                    stats.dropped += 1;
                 }
                 Verdict::SkipToKey => {
                     frames.clear();
                     skip_to_key = true;
                     dropped += 1;
+                    late = true;
+                    stats.dropped += 1;
                     log::debug!(
                         "media: video {} ms late, skipping to a key frame",
                         -early / 1000
@@ -782,6 +794,7 @@ fn video_thread(s: Arc<Shared>) {
             if dropped > 0 && dropped.is_multiple_of(30) {
                 log::debug!("media: {dropped} pictures dropped");
             }
+            stats.report();
         }
         if ended && frames.is_empty() {
             s.set_done(Kind::Video, epoch);
@@ -789,13 +802,70 @@ fn video_thread(s: Arc<Shared>) {
     }
 }
 
-/// The picture to Servo's renderer (inline video). shortcut: WB7c's full-screen path hands `f` to NEOWEB instead.
-fn present(s: &Shared, f: &video::Frame, scratch: &mut Vec<u32>, convert: &mut Recent) {
-    let Some(r) = &s.renderer else { return };
+/// Whether an H.264 sample (length-prefixed NAL units, 4-byte lengths as every avcC we meet) holds only slices no
+/// other picture refers to (`nal_ref_idc` 0, not IDR): skipping its decode loses nothing but the picture itself.
+// shortcut: assumes 4-byte NAL lengths (avcC's lengthSizeMinusOne 3); a 1- or 2-byte stream just never skips
+fn disposable(data: &[u8]) -> bool {
+    let mut at = 0;
+    let mut slices = 0;
+    while at + 5 <= data.len() {
+        let n = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+        let h = data[at + 4];
+        match h & 0x1f {
+            1 if h & 0x60 == 0 => slices += 1,
+            1 | 5 => return false,
+            _ => {}
+        }
+        at += 4 + n;
+    }
+    slices > 0 && at == data.len()
+}
+
+/// WB7d's numbers (video-sync.md step 5), logged every 10 s while playing: |A−V| p95 of the pictures shown, and the
+/// pictures dropped late or not decoded.
+#[derive(Default)]
+struct SyncStats {
+    av_us: Vec<i64>,
+    dropped: u32,
+    skipped: u32,
+    since: Option<Instant>,
+}
+
+impl SyncStats {
+    fn shown(&mut self, early_us: i64) {
+        self.av_us.push(early_us.abs());
+    }
+
+    fn report(&mut self) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.av_us.sort_unstable();
+        let n = self.av_us.len();
+        let p95 = if n == 0 {
+            0
+        } else {
+            self.av_us[(n * 95 / 100).min(n - 1)] / 1000
+        };
+        log::warn!(
+            "media: 10 s: {n} shown, |A-V| p95 {p95} ms, {} dropped late, {} not decoded",
+            self.dropped,
+            self.skipped
+        );
+        *self = SyncStats::default();
+    }
+}
+
+/// The picture into NEOWEB's surface (WB7c's direct path, full screen), else to Servo's renderer (inline video).
+fn present(s: &Shared, f: &video::Frame, convert: &mut Recent) {
     let t0 = Instant::now();
-    if let Some(v) = crate::frame::bgra(f, scratch) {
-        r.lock().unwrap().render(v);
-        s.send(PlayerEvent::VideoFrameUpdated);
+    if !crate::surface::draw(f) {
+        let Some(r) = &s.renderer else { return };
+        if let Some(v) = crate::frame::bgra(f) {
+            r.lock().unwrap().render(v);
+            s.send(PlayerEvent::VideoFrameUpdated);
+        }
     }
     convert.add(t0.elapsed().as_micros() as i64);
 }
@@ -1034,5 +1104,21 @@ fn control(s: Arc<Shared>) {
             }
         }
         s.wait(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disposable_is_non_reference_slices_only() {
+        let nal = |h: u8| [&[0u8, 0, 0, 2][..], &[h, 0x88]].concat();
+        assert!(disposable(&nal(0x01))); // non-IDR slice, nal_ref_idc 0
+        assert!(!disposable(&nal(0x21))); // a reference slice
+        assert!(!disposable(&nal(0x65))); // IDR
+        assert!(!disposable(&nal(0x06))); // SEI only: no slice
+        assert!(disposable(&[nal(0x06), nal(0x01)].concat()));
+        assert!(!disposable(&[0, 0, 0, 9, 1])); // cut short
     }
 }

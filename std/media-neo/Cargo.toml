@@ -20,6 +20,8 @@ servo-media-dummy = { path = "../../../../fork/servo/components/media/backends/d
 servo-base = { path = "../../../../fork/servo/components/shared/base" }
 # Files' containers and decoders (FA12), unchanged: MP4, Matroska/WebM; H.264, VP8, VP9; AAC, Vorbis, Opus
 neo-format-media = { git = "https://github.com/NeoSymbian/files", rev = "00567a7a1cf94416e0123f44e229c4e87f595ff0", features = ["video"] }
+# WB7d: the threaded H.264 decoder (feature std): the rev neo-format-media pins, so cargo builds one rust_h264
+rust_h264 = { git = "https://github.com/NeoSymbian/rust_h264", rev = "77b87a5a17f6882ddfa9106205f32ff0b62d59c4", default-features = false, features = ["std"] }
 neo-format-archive = { git = "https://github.com/NeoSymbian/files", rev = "00567a7a1cf94416e0123f44e229c4e87f595ff0" }
 # fMP4 init and media segments for MSE: the version neo-format-media pins
 shiguredo_mp4 = "=2026.6.0-canary.3"
@@ -27,8 +29,8 @@ log = "0.4"
 
 [target.'cfg(target_os = "symbian")'.dependencies]
 e32.workspace = true
-# NeoAudio's protocol (AUDIOD), the rev Files pins
-neoaudio = { git = "https://github.com/NeoSymbian/neohw", rev = "231a7a14967604bfa173ecbb72c25bb4f6cbd15b" }
+# NeoAudio's protocol (AUDIOD): 1.2 (WB7e), whose INFO says how much the ADSP still holds and when it counted
+neoaudio = { git = "https://github.com/NeoSymbian/neohw", rev = "be83269624061f7be7be6c4d6d1d1c6335b04edf" }
 
 [lints.rust]
 # NeoSymbian's target_os, unknown to host builds

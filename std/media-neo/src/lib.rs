@@ -11,10 +11,12 @@ mod cache;
 pub mod clock;
 mod feed;
 mod frame;
+mod h264;
 mod mse;
 mod platform;
 mod player;
 mod sink;
+pub mod surface;
 mod types;
 
 use std::collections::HashMap;

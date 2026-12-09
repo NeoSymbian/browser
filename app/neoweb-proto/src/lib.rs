@@ -41,6 +41,11 @@
 //!   and its full screen [`Event::Fullscreen`]; NEOWEB draws `br2-video`'s controls over it and answers with
 //!   [`Command::MediaOp`]. A hidden NEOWEB pauses the media.
 //!
+//! - **The direct video path (1.7, WB7c):** in full screen with the controls hidden, NEOWEB hands the engine its neoui
+//!   surface ([`func::SURFACE`]). The engine then paints no page: the playing video converts each picture straight into
+//!   the surface and sends [`Event::VideoFrame`] at its time; NEOWEB shows it (neoui `DAMAGE`) and answers
+//!   [`Command::VideoShown`], after which the engine may write the surface again. `SURFACE` with no handle ends it.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -53,7 +58,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 6, 0);
+pub const VERSION: (u8, u8, u16) = (1, 7, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one encoded event (URLs and titles are cut to fit).
@@ -67,6 +72,9 @@ pub mod func {
     pub const FRAMES: i32 = 3;
     /// Completes the session's held NEXT_EVENT with `KErrCancel` (-3).
     pub const CANCEL: i32 = 4;
+    /// The direct video path (1.7): slot 0 NEOWEB's neoui surface chunk as a handle argument (an ordinary 0 stops
+    /// it), 1 the surface's width (pixels a row), 2 its rows, 3 the turn (0 none, 1 a quarter clockwise: landscape).
+    pub const SURFACE: i32 = 5;
 }
 
 /// A rectangle in page pixels.
@@ -208,6 +216,10 @@ pub enum Command {
     MediaOp {
         op: MediaOp,
         value: u32,
+    },
+    /// The surface holds [`Event::VideoFrame`] `seq`'s picture on screen: the engine may write the next (1.7).
+    VideoShown {
+        seq: u32,
     },
 }
 
@@ -432,6 +444,10 @@ pub enum Event {
     },
     /// The page's media changed (1.6): sent on play, pause, seek, volume, and about once a second while it plays.
     Media(Media),
+    /// A picture is in NEOWEB's surface (1.7, [`func::SURFACE`]): show the whole surface, then [`Command::VideoShown`].
+    VideoFrame {
+        seq: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,6 +642,7 @@ impl Command {
             Command::ClearSite => w.u8(29),
             Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
             Command::Prefs { js, cookies } => w.u8(31).u8(*js as u8).u8(*cookies),
+            Command::VideoShown { seq } => w.u8(32).u32(*seq),
         }
         .0
     }
@@ -734,6 +751,7 @@ impl Command {
                 js: r.bool()?,
                 cookies: r.u8()?,
             },
+            32 => Command::VideoShown { seq: r.u32()? },
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -911,6 +929,7 @@ impl Event {
                 .u32(m.buffered_ms)
                 .u8(m.playing as u8)
                 .u8(m.volume),
+            Event::VideoFrame { seq } => w.u8(23).u32(*seq),
         }
         .0
     }
@@ -1058,6 +1077,7 @@ impl Event {
                 playing: r.bool()?,
                 volume: r.u8()?,
             }),
+            23 => Event::VideoFrame { seq: r.u32()? },
             _ => return Err(BadMessage),
         };
         r.end(e)
@@ -1157,6 +1177,7 @@ mod tests {
                 op: MediaOp::Seek,
                 value: 84_000,
             },
+            Command::VideoShown { seq: 9 },
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,
@@ -1274,6 +1295,7 @@ mod tests {
                 error: String::new(),
             },
             Event::Fullscreen { on: true },
+            Event::VideoFrame { seq: 5 },
             Event::Media(Media {
                 title: "EKA2 boots on the Pixel 3a XL".to_string(),
                 domain: "video.example.org".to_string(),

@@ -128,6 +128,19 @@ impl Engine {
         self.session.send_receive(func::COMMAND, &args).map(|_| ())
     }
 
+    /// WB7c's direct path ([`func::SURFACE`]): `Some((surface handle, width, rows, turn))` hands the engine NEOWEB's
+    /// neoui surface for the playing video to draw into; `None` takes it back.
+    pub fn surface(&self, target: Option<(i32, i32, i32, i32)>) -> Result<(), i32> {
+        let mut args = TIpcArgs::new();
+        if let Some((h, w, rows, turn)) = target {
+            args.handle(0, h).int(1, w).int(2, rows).int(3, turn);
+        } else {
+            args.int(1, 0);
+        }
+        e32::dprintln!("neoweb: -> Surface {:?}", target.map(|t| (t.1, t.2, t.3)));
+        self.session.send_receive(func::SURFACE, &args).map(|_| ())
+    }
+
     /// Copy a published frame while its buffer is held. The caller returns it with FrameShown after installing the image.
     pub fn frame(&self, buffer: u8, width: u32, height: u32) -> Result<Image, i32> {
         let &offset = self
@@ -272,6 +285,13 @@ impl Connection {
             }
             // Connected sends the latest viewport and requested URL, including edits made during launch.
             Self::Offline | Self::Starting(_) => Ok(()),
+        }
+    }
+
+    pub fn surface(&self, target: Option<(i32, i32, i32, i32)>) -> Result<(), i32> {
+        match self {
+            Self::Online { engine, .. } => engine.surface(target),
+            _ => Err(err::KERR_SERVER_TERMINATED),
         }
     }
 

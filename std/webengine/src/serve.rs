@@ -90,6 +90,43 @@ struct Engine {
     chunk_handle: i32,
 }
 
+impl Engine {
+    /// `func::SURFACE`: starts the direct video path into NEOWEB's surface (slot 0), or ends it (a width of 0).
+    fn surface(&self, m: &Message) -> i32 {
+        let (w, rows, turn) = (m.int(1), m.int(2), m.int(3));
+        if w <= 0 || rows <= 0 {
+            media_neo::surface::set(None);
+            println!("neowebe: video surface off");
+            return 0;
+        }
+        let chunk = match m.open_chunk(0) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("neowebe: video surface: open {e}");
+                return e;
+            }
+        };
+        let surface = media_neo::surface::Surface {
+            base: chunk.base().cast(),
+            stride: w as usize,
+            rows: rows as usize,
+            turn: if turn == 1 { media_neo::surface::Turn::Quarter } else { media_neo::surface::Turn::None },
+        };
+        let shared = self.shared.clone();
+        let told: media_neo::surface::Told = Box::new(move |seq| post(&shared, Event::VideoFrame { seq }));
+        media_neo::surface::set(Some((surface, Box::new(SendChunk(chunk)), told)));
+        // the page stops painting: wake the loop so a pending paint sees it
+        self.waker.wake();
+        println!("neowebe: video surface {w}x{rows} turn {turn}");
+        0
+    }
+}
+
+/// The surface chunk's handle, kept open by media-neo while it draws there.
+struct SendChunk(#[allow(dead_code)] Chunk);
+// SAFETY: a chunk handle is the process's (EOwnerProcess), usable and closable from any of its threads.
+unsafe impl Send for SendChunk {}
+
 impl Service for Engine {
     type Session = ();
 
@@ -109,6 +146,11 @@ impl Service for Engine {
             func::COMMAND => {
                 let cmd = m.read8_vec(0).ok().and_then(|b| Command::decode(&b).ok());
                 match cmd {
+                    // the direct video path's answer, straight to the waiting video thread
+                    Some(Command::VideoShown { seq }) => {
+                        media_neo::surface::shown(seq);
+                        m.complete(0);
+                    }
                     Some(c) => {
                         self.shared.lock().unwrap().cmds.push_back(c);
                         m.complete(0);
@@ -128,6 +170,10 @@ impl Service for Engine {
                 }
             }
             func::FRAMES => m.complete_with_handle(self.chunk_handle),
+            func::SURFACE => {
+                let r = self.surface(&m);
+                m.complete(r);
+            }
             func::CANCEL => {
                 if let Some(h) = self.shared.lock().unwrap().held.take() {
                     h.complete(KERR_CANCEL);
@@ -144,6 +190,7 @@ impl Service for Engine {
             h.complete(KERR_CANCEL);
         }
         s.events.clear(); // a client that comes next starts afresh (and gets the frame buffers back: `reset`)
+        media_neo::surface::set(None);
         s.sessions -= 1;
         if s.sessions == 0 {
             s.quit = true;
@@ -451,6 +498,9 @@ impl WebViewDelegate for Delegate {
 
     fn notify_fullscreen_state_changed(&self, view: WebView, on: bool) {
         println!("neowebe: full screen {on}");
+        if !on {
+            media_neo::surface::set(None);
+        }
         self.page(&view, Event::Fullscreen { on });
     }
 
@@ -799,6 +849,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut reveal_at: Option<std::time::Instant> = None;
     let mut buffers = Buffers::default();
     let mut pending = false;
+    // WB7c: the direct path just ended: the page paints again, over the video left in NEOWEB's surface
+    let mut was_direct = false;
     let mut stats = Stats::default();
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
@@ -927,6 +979,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     pending = true;
                 }
                 Command::FrameShown { seq } => buffers.shown(seq),
+                Command::VideoShown { seq } => media_neo::surface::shown(seq),
                 // the page's own controls, answered whichever tab is shown
                 c @ (Command::Answer { .. }
                 | Command::Choose { .. }
@@ -1023,7 +1076,12 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             pending = true;
         }
         let view = delegate.tabs.borrow().shown_view().cloned();
+        // WB7c's direct path: the video draws into NEOWEB's surface, the page waits
+        let direct = media_neo::surface::active();
+        pending |= was_direct && !direct;
+        was_direct = direct;
         if pending
+            && !direct
             && let Some(webview) = &view
             && let Some(i) = buffers.free()
         {

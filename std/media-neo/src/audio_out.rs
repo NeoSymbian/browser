@@ -104,13 +104,16 @@ mod neo {
     use e32::sys::{TPtr8, TPtrC8};
     use neoaudio::{Info, op};
 
-    /// Files' clock subtracts this from NeoAudio's played count (video-sync.md: a guess, not measured yet).
+    /// A 1.0/1.1 AUDIOD's count has no time: Files' guess of what follows it (video-sync.md).
     const LATENCY_US: i64 = 160_000;
 
     /// One NeoAudio stream (neohw `neoaudio`: OPEN, WRITE, PAUSE, STOP, VOLUME, INFO).
     pub struct NeoAudioOut {
         s: Session,
         bytes: Vec<u8>,
+        rate: u32,
+        /// The last INFO (1.2: `dsp_frames` not heard yet when the count was taken at fast counter `at`).
+        info: Option<Info>,
     }
 
     impl NeoAudioOut {
@@ -130,6 +133,8 @@ mod neo {
             Ok(NeoAudioOut {
                 s,
                 bytes: Vec::new(),
+                rate: rate.max(1),
+                info: None,
             })
         }
 
@@ -158,10 +163,11 @@ mod neo {
             let mut des = TPtr8::new(&mut b);
             let mut a = TIpcArgs::new();
             a.des8(0, &mut des);
-            match self.s.send_receive(op::INFO, &a) {
-                Ok(_) => Info::from_bytes(&b).map_or(0, |i| i.frames),
-                Err(_) => 0,
-            }
+            self.info = match self.s.send_receive(op::INFO, &a) {
+                Ok(_) => Info::from_bytes(&b),
+                Err(_) => None,
+            };
+            self.info.map_or(0, |i| i.frames)
         }
 
         fn pause(&mut self, paused: bool) {
@@ -176,8 +182,18 @@ mod neo {
             self.call(op::VOLUME, (volume.clamp(0.0, 1.0) * 100.0).round() as i32);
         }
 
+        /// WB7d: the ADSP's frames not heard yet at the count, less the time since it (NeoAudio 1.2); Files' guess
+        /// for an older AUDIOD (`at` 0).
         fn latency_us(&self) -> i64 {
-            LATENCY_US
+            let hz = e32::time::fast_counter_hz();
+            match self.info {
+                Some(i) if i.at != 0 && hz != 0 => {
+                    let since =
+                        e32::time::fast_counter().wrapping_sub(i.at) as i64 * 1_000_000 / hz as i64;
+                    (i64::from(i.dsp_frames) * 1_000_000 / i64::from(self.rate) - since).max(0)
+                }
+                _ => LATENCY_US,
+            }
         }
     }
 }
