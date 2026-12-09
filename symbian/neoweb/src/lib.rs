@@ -25,9 +25,9 @@ use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
 use neoweb_core::controls::{self, BackStep};
 use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
-use neoweb_core::{Header, LiveTab, START, Security, count_label, safety, start};
+use neoweb_core::{Header, LiveTab, START, Security, count_label, media, safety, start};
 use neoweb_proto::{
-    Command, DialogKind, Event, PageErrorKind, PressKind, SelectItem, SelectOp, TouchKind,
+    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SelectItem, SelectOp, TouchKind,
 };
 use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, SelectRow, ShortcutTile, Spot, Suggest, TabCard,
@@ -139,6 +139,8 @@ struct Model {
     unsafe_hosts: Vec<String>,
     /// Settings' measure and clear of the browser's data (D4)
     owner: owner::Owner,
+    /// the volume the video's sound-on button gives back (br2-video; 0 = never muted here)
+    unmute: u8,
 }
 
 impl Model {
@@ -688,6 +690,29 @@ impl Model {
                     });
                 }
             }
+            // br2-video's controls (WB7c): neoweb-proto's MediaOp numbers; volume mutes or gives the sound back
+            "video" => {
+                let volume = self.live.media.as_ref().map_or(100, |m| m.volume);
+                let (op, value) = match i {
+                    0 => (MediaOp::Play, 0),
+                    1 => (MediaOp::Pause, 0),
+                    3 if volume > 0 => {
+                        self.unmute = volume;
+                        (MediaOp::Volume, 0)
+                    }
+                    3 if self.unmute > 0 => (MediaOp::Volume, u32::from(self.unmute)),
+                    3 => (MediaOp::Volume, 100),
+                    _ => (MediaOp::ExitFullscreen, 0),
+                };
+                return Some(Command::MediaOp { op, value });
+            }
+            "video-seek" => {
+                let dur = self.live.media.as_ref().map_or(0, |m| m.dur_ms);
+                return Some(Command::MediaOp {
+                    op: MediaOp::Seek,
+                    value: media::seek_ms(i, dur),
+                });
+            }
             // "upload" opens Files (App needed: run's loop); "login" waits for WB6's store
             // tabs, Options, bookmarks, site info, edit shortcuts: UI2–UI5
             _ => {}
@@ -952,7 +977,16 @@ impl Model {
         let InputEvent::Touch { id, x, y, phase } = input else {
             return None;
         };
-        let y = y - ui.get_page_top_px();
+        // full screen (WB7c): the video's controls take every touch; another element gets them turned back from
+        // landscape (neoapp's dispatch_touch) and at the engine's half size (resize)
+        let (x, y) = if self.showing_web && self.live.fullscreen {
+            if self.live.media.is_some() {
+                return None;
+            }
+            (y / 2, (ui.get_page_height_px() - 1 - x) / 2)
+        } else {
+            (x, y - ui.get_page_top_px())
+        };
         // an open sheet, Opened pages or a library view takes the touches (Codex review #1), and so does the
         // selection bar's band (its y is in surface px; `y` here is the page's)
         let st = ui.global::<BrowserState>();
@@ -1131,6 +1165,37 @@ impl Model {
             })
             .collect();
         s.set_suggestions(model(rows));
+        // br2-video (WB7c): full screen, and the controls once the page reports its media
+        let full = self.showing_web && self.live.fullscreen;
+        s.set_fullscreen(full);
+        let video = self.live.media.as_ref().filter(|_| full);
+        s.set_video_media(video.is_some());
+        if let Some(v) = video {
+            let domain = if v.domain.is_empty() {
+                header.domain.as_str()
+            } else {
+                v.domain.as_str()
+            };
+            s.set_video_title(v.title.as_str().into());
+            s.set_video_domain(domain.into());
+            s.set_video_playing(v.playing);
+            s.set_video_muted(v.volume == 0);
+            s.set_video_time(media::clock(v.pos_ms).as_str().into());
+            s.set_video_live(v.dur_ms == 0);
+            let total = if v.dur_ms == 0 {
+                String::new()
+            } else {
+                media::clock(v.dur_ms)
+            };
+            s.set_video_total(total.as_str().into());
+            s.set_video_played(media::fraction(v.pos_ms, v.dur_ms));
+            s.set_video_buffered(media::fraction(v.buffered_ms, v.dur_ms));
+        }
+    }
+
+    /// The page's media plays: the screen stays on (inline too, WB7c).
+    fn playing(&self) -> bool {
+        self.showing_web && self.live.media.as_ref().is_some_and(|m| m.playing)
     }
 }
 
@@ -1345,6 +1410,13 @@ fn run() -> Result<(), i32> {
                         app.handle(&event);
                     }
                     match event {
+                        // Back leaves a page's full screen first (WB7c)
+                        AppEvent::Back if m.showing_web && m.live.fullscreen => {
+                            m.out.push(Command::MediaOp {
+                                op: MediaOp::ExitFullscreen,
+                                value: 0,
+                            })
+                        }
                         // the kit's sheets close first (their cancel comes back as an action)
                         AppEvent::Back if neoapp::kit_back!(ui) => {}
                         AppEvent::Back => actions.borrow_mut().push_back(("back".into(), 0)),
@@ -1401,6 +1473,11 @@ fn run() -> Result<(), i32> {
                                 });
                             }
                         }
+                        // ui.md: a hidden page pauses its media
+                        AppEvent::Visible(false) if m.playing() => m.out.push(Command::MediaOp {
+                            op: MediaOp::Pause,
+                            value: 0,
+                        }),
                         AppEvent::Visible(true) => {
                             if !core::mem::replace(&mut m.owner.jobs.shown, true)
                                 && matches!(connection, Connection::Offline)
@@ -1604,10 +1681,17 @@ async fn wake(app: &App) {
 }
 
 fn resize(app: &App, ui: &BrowserApp) -> Command {
+    // shortcut: full screen (2160 x 1080) asks for half the pixels, as the engine's frame buffers are 1080 wide; the
+    // picture is scaled up (WebPage's fill) until the direct path draws video frames itself
+    let half = if ui.global::<BrowserState>().get_fullscreen() {
+        2
+    } else {
+        1
+    };
     Command::Resize {
-        w: ui.get_page_width_px() as u32,
-        h: ui.get_page_height_px() as u32,
-        dpr_milli: (app.dp * 1000.0 + 0.5) as u32,
+        w: ui.get_page_width_px() as u32 / half,
+        h: ui.get_page_height_px() as u32 / half,
+        dpr_milli: (app.dp * 1000.0 / half as f32 + 0.5) as u32,
     }
 }
 
@@ -1627,11 +1711,15 @@ fn sync(app: &App, ui: &BrowserApp, m: &mut Model, shown: &mut Page) -> Result<(
     } else {
         &m.live.title
     };
+    let full = m.showing_web && m.live.fullscreen;
     let page = Page {
         title: title[..title.floor_char_boundary(ipc::TITLE_MAX)].into(),
         can_back: m.editing || m.showing_web || ui.global::<Kit>().get_layers() > 0,
-        ..Page::default()
+        // br2-video (WB7c): no status bar or nav, landscape; the screen stays on while media plays, inline too
+        full,
+        awake: full || m.playing(),
     };
+    app.set_landscape(full);
     if page != *shown {
         app.page(&page)?;
         *shown = page;

@@ -12,6 +12,7 @@ import { CaptiveBanner, CertErrorPage, CrashedPage, FakePages, OfflinePage, WebP
 import { PromptSheet, SelectSheet, UploadSheet, LoginSheet, OptionsSheet, LinkMenu, SiteInfoSheet, SelectRow, RecentFile } from "sheets.slint";
 import { TabsView, TabCard } from "tabs.slint";
 import { LibraryView, BookmarkRow, HistoryRow, DownloadRow } from "library.slint";
+import { VideoControls } from "video.slint";
 
 export { Theme, Kit, Scroll, KeyboardFocus, SelectRow, RecentFile, TabCard, BookmarkRow, HistoryRow, DownloadRow }
 
@@ -145,6 +146,18 @@ export global BrowserState {
     in property <string> site-until;
     in property <string> site-cookies;
     in property <string> site-error;
+    // br2-video (UI6, WB7c): the page full screen (landscape, no chrome) and its media's controls
+    in property <bool> fullscreen;
+    in property <bool> video-media;
+    in property <string> video-title;
+    in property <string> video-domain;
+    in property <bool> video-playing;
+    in property <bool> video-muted;
+    in property <string> video-time;
+    in property <string> video-total;
+    in property <float> video-played;
+    in property <float> video-buffered;
+    in property <bool> video-live;
     callback act(string, int);
 }
 
@@ -680,10 +693,10 @@ export component BrowserApp inherits Window {
     // every letter the kit's translations (hy, ru) and typed text may hold, baked in
     Alphabets { }
     // neoapp sizes the window in surface pixels. Use the same bounds for the image, Resize and page touches.
-    out property <int> page-top-px: round((Theme.header-h + (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px);
+    out property <int> page-top-px: BrowserState.fullscreen ? 0 : round((Theme.header-h + (BrowserState.captive-ssid != "" ? 60 * Theme.dp : 0)) / 1px);
     out property <int> page-width-px: round(root.width / 1px);
     // br2-form: with the keyboard up the page ends at the keyboard (679 − 48 − 276 = 355 dp), over the footer
-    out property <int> page-height-px: max(0, round((root.height - (BrowserState.keyboard-px > 0 ? BrowserState.keyboard-px * 1px : Theme.footer-h)) / 1px) - page-top-px);
+    out property <int> page-height-px: BrowserState.fullscreen ? round(root.height / 1px) : max(0, round((root.height - (BrowserState.keyboard-px > 0 ? BrowserState.keyboard-px * 1px : Theme.footer-h)) / 1px) - page-top-px);
     if BrowserState.editing: Suggestions {
         y: Theme.header-h;
         height: root.height - Theme.header-h;
@@ -721,7 +734,24 @@ export component BrowserApp inherits Window {
             check-wifi => { BrowserState.act("check-wifi", 0); }
         }
     }
-    if !BrowserState.editing && BrowserState.captive-ssid != "": CaptiveBanner {
+    if BrowserState.fullscreen && BrowserState.video-media: VideoControls {
+        title: BrowserState.video-title;
+        domain: BrowserState.video-domain;
+        playing: BrowserState.video-playing;
+        muted: BrowserState.video-muted;
+        time: BrowserState.video-time;
+        total: BrowserState.video-total;
+        played: BrowserState.video-played;
+        buffered: BrowserState.video-buffered;
+        live: BrowserState.video-live;
+        act(op) => {
+            BrowserState.act("video", op);
+        }
+        seek(permille) => {
+            BrowserState.act("video-seek", permille);
+        }
+    }
+    if !BrowserState.editing && !BrowserState.fullscreen && BrowserState.captive-ssid != "": CaptiveBanner {
         y: Theme.header-h;
         ssid: BrowserState.captive-ssid;
         dismissed => { BrowserState.act("captive-dismiss", 0); }
@@ -738,11 +768,13 @@ export component BrowserApp inherits Window {
         scrolled(dp) => { BrowserState.act("scroll", dp); }
     }
     AddressBar {
+        visible: !BrowserState.fullscreen;
         y: BrowserState.chrome-shown ? 0 : -self.height;
         animate y { duration: 150ms; }
     }
 
     BrowserFooter {
+        visible: !BrowserState.fullscreen;
         y: BrowserState.chrome-shown ? root.height - self.height : root.height;
         animate y { duration: 150ms; }
     }

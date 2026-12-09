@@ -137,15 +137,20 @@ impl Shot {
 
     /// Draw the app `h_dp` high; the pixels as 0xRRGGBB.
     pub fn draw_at(&self, h_dp: u32) -> Vec<u32> {
-        let h = h_dp * 3;
-        if self.window.size().height != h {
-            self.window.set_size(slint::PhysicalSize::new(W, h));
+        self.draw_wh(W / 3, h_dp)
+    }
+
+    /// Draw the window `w_dp` x `h_dp` (a landscape page: 720 x 360); the pixels as 0xRRGGBB, `w_dp * 3` a row.
+    pub fn draw_wh(&self, w_dp: u32, h_dp: u32) -> Vec<u32> {
+        let size = slint::PhysicalSize::new(w_dp * 3, h_dp * 3);
+        if self.window.size() != size {
+            self.window.set_size(size);
         }
         self.settle();
         self.window.request_redraw();
-        let mut px = vec![Px(0); (W * h) as usize];
+        let mut px = vec![Px(0); (size.width * size.height) as usize];
         self.window.draw_if_needed(|r| {
-            r.render(&mut px, W as usize);
+            r.render(&mut px, size.width as usize);
         });
         px.into_iter().map(|p| p.0).collect()
     }
@@ -156,14 +161,26 @@ impl Shot {
         save(name, &px, h_dp * 3);
         px
     }
+
+    /// [`Shot::draw_wh`], saved as `snapshots/<name>.png`.
+    pub fn shoot_wh(&self, name: &str, w_dp: u32, h_dp: u32) -> Vec<u32> {
+        let px = self.draw_wh(w_dp, h_dp);
+        save_wh(name, &px, w_dp * 3, h_dp * 3);
+        px
+    }
 }
 
 /// Save 0xRRGGBB pixels, `W` wide and `h` high, as `snapshots/<name>.png`.
 pub fn save(name: &str, px: &[u32], h: u32) {
+    save_wh(name, px, W, h)
+}
+
+/// Save 0xRRGGBB pixels, `w` x `h`, as `snapshots/<name>.png`.
+pub fn save_wh(name: &str, px: &[u32], w: u32, h: u32) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../snapshots");
     std::fs::create_dir_all(&root).unwrap();
     let file = std::fs::File::create(root.join(format!("{name}.png"))).unwrap();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, h);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().unwrap();
