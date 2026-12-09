@@ -86,18 +86,21 @@ fn ui3_boards() {
         [("upload".to_string(), 1), ("upload".to_string(), 12)]
     );
 
-    // br2-login-save: Save is off (B11); Not now answers 1
+    // br2-login-save: Save is on (B11, WB9) and answers 2; Not now answers 1
     page(&s, 2, "github.com");
     st.set_sheet_site("github.com".into());
     st.set_sheet_text("ava@example.org".into());
+    st.set_login_can_save(true);
     s.ui.invoke_show_sheet(4);
     s.settle();
     s.shoot_at("br2-login-save", GESTURES);
     s.take_acts();
-    s.tap(308.0, 679.0 - 12.0 - 4.0 - 20.0); // Save: disabled
-    assert!(s.take_acts().is_empty());
     s.tap(180.0, 80.0); // outside = Not now
     assert_eq!(s.take_acts(), [("login".to_string(), 1)]);
+    s.ui.invoke_show_sheet(4);
+    s.settle();
+    s.tap(308.0, 679.0 - 12.0 - 4.0 - 20.0); // Save
+    assert_eq!(s.take_acts(), [("login".to_string(), 2)]);
 
     // a <select> with a group and a disabled option; a tap picks and closes
     let row = |label: &str, group: bool, disabled: bool, selected: bool| SelectRow {

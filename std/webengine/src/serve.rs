@@ -488,6 +488,9 @@ impl WebViewDelegate for Delegate {
                     user: user.clone(),
                     password,
                 };
+                if crate::logins::known(&login) {
+                    return;
+                }
                 let id = c.add(None, Pending::Login(login));
                 drop(c);
                 self.post(Event::Login { id, user });
