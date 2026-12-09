@@ -8,6 +8,9 @@ pub const AUDIO_CPU: usize = 5;
 pub const DEMUX_CPU: usize = 4;
 /// WB7c's direct path: the converter (the other A75), so a picture converts while the next one decodes.
 pub const CONVERT_CPU: usize = 6;
+/// WB9d: the converter's helper, which draws the bottom rows of each picture. An A55 nobody else pins: 0 takes every
+/// interrupt (the kernel routes all SPIs to CPU 0), 4 and 5 run the demuxer and the audio thread, which must not underrun.
+pub const HELPER_CPU: usize = 3;
 /// The boost asked for each time, renewed every second while playing.
 pub const BOOST_MS: usize = 2000;
 

@@ -850,10 +850,15 @@ impl SyncStats {
         } else {
             self.av_us[(n * 95 / 100).min(n - 1)] / 1000
         };
+        // WB9d: the direct path's converter, whose cycle (conversion + NEOWEB's answer) bounds the frame rate
+        let (conv, wait, lost) = crate::surface::worst();
         log::warn!(
-            "media: 10 s: {n} shown, |A-V| p95 {p95} ms, {} dropped late, {} not decoded",
+            "media: 10 s: {n} shown, |A-V| p95 {p95} ms, {} dropped late, {} not decoded; direct: convert max {} ms, \
+             shown wait max {} ms, {lost} lost",
             self.dropped,
-            self.skipped
+            self.skipped,
+            conv / 1000,
+            wait / 1000
         );
         *self = SyncStats::default();
     }
