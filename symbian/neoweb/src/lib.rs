@@ -33,7 +33,7 @@ use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, SelectRow, ShortcutTile, Spot, Suggest, TabCard,
     Theme,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
 
 e32::main!(main);
 
@@ -97,6 +97,9 @@ struct Model {
     visited: Vec<(String, String)>,
     editing: bool,
     suggestions: Vec<Suggestion>,
+    /// the suggestion and recently-visited rows on the UI, kept across `show`s (`keep`)
+    suggest_rows: Rc<VecModel<Suggest>>,
+    recent_rows: Rc<VecModel<SharedString>>,
     fingers: Fingers,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
@@ -128,7 +131,6 @@ struct Model {
     finding: bool,
     /// the next copied text is a search (the selection bar's Search), not for the clipboard
     search_copy: bool,
-    desktop: bool,
     /// bookmarks, history, downloads, settings (UI4)
     lib: library::Library,
     /// the shell's QUERY is "Clear browsing data?"
@@ -176,8 +178,21 @@ impl Model {
             self.thumbs.retain(|(t, _)| *t != cur);
             self.thumbs.push((cur, thumb(&img)));
         }
+        let old = self.tabs.current;
         match f(&mut self.tabs) {
-            Some(c) => self.apply_change(ui, c),
+            Some(c) => {
+                // the engine still shows the old tab: pause it when it closes, or when it is left and background
+                // play is off (the servo fork stops a closed page's players too)
+                let closing = old.is_some_and(|o| c.free.contains(&o));
+                let leaving = old.is_some() && c.show.as_ref().map(|(t, _)| *t) != old;
+                if self.showing_web && (closing || leaving && !self.lib.settings.background_media) {
+                    self.out.push(Command::MediaOp {
+                        op: MediaOp::Pause,
+                        value: 0,
+                    });
+                }
+                self.apply_change(ui, c)
+            }
             None => self.note = Some("30 pages are open: close one first"),
         }
     }
@@ -265,7 +280,7 @@ impl Model {
                 }
             }
             // br2-siteinfo: the sheet at once, its rows when the engine answers
-            "site-info" if self.showing_web && self.live.error.is_none() => {
+            "site-info" if self.showing_web => {
                 s.set_site_title(self.live.title.as_str().into());
                 let initial = Header::of(&self.live.url)
                     .domain
@@ -279,10 +294,18 @@ impl Model {
                         .as_str()
                         .into(),
                 );
-                s.set_site_checked(false);
                 s.set_site_cookies("".into());
                 ui.invoke_show_sheet(7);
-                self.out.push(Command::SiteInfo);
+                // an error page has no connection to ask about: the sheet says why instead
+                if self.live.error.is_some() {
+                    let why = alloc::format!("{} ({})", s.get_error_title(), s.get_error_code());
+                    s.set_site_error(why.as_str().into());
+                    s.set_site_checked(true);
+                } else {
+                    s.set_site_error("".into());
+                    s.set_site_checked(false);
+                    self.out.push(Command::SiteInfo);
+                }
             }
             "site-clear" => {
                 ui.invoke_show_sheet(0);
@@ -300,12 +323,10 @@ impl Model {
                 }
                 2 if self.showing_web => self.share(app, &self.live.url.clone()),
                 3 if self.showing_web => self.copy_link(app, &self.live.url.clone()),
+                // the same setting as Settings' switch: saved, the Settings row follows
                 4 => {
-                    self.desktop = !self.desktop;
-                    self.out.push(Command::DesktopSite(self.desktop));
-                    if self.showing_web {
-                        self.out.push(Command::Reload);
-                    }
+                    let on = !self.lib.settings.desktop_site;
+                    return self.act2(app, ui, "set-desktop", i32::from(on));
                 }
                 5..=8 => {
                     ui.invoke_show_library(i - 4);
@@ -332,6 +353,14 @@ impl Model {
                 let mut out = Vec::new();
                 let then = self.lib.act(app, ui, a, i, &mut out);
                 self.out.extend(out);
+                // the engine applies these from the next load: the shown page loads again
+                if matches!(a, "set-desktop" | "set-js") {
+                    if self.showing_web {
+                        self.out.push(Command::Reload);
+                    }
+                    // the Options tile changes it too: the Settings row follows
+                    self.lib.show(ui);
+                }
                 match then {
                     library::Then::Nothing => {}
                     library::Then::Go(url) => {
@@ -1128,7 +1157,7 @@ impl Model {
         s.set_count(count_label(self.tabs.list.len()).as_str().into());
         s.set_finding(self.finding);
         s.set_bookmarked(self.showing_web && self.lib.bookmarks.is_bookmarked(&self.live.url));
-        s.set_desktop_site(self.desktop);
+        s.set_desktop_site(self.lib.settings.desktop_site);
         if self.selection.is_empty() {
             s.set_selection_shown(false);
         }
@@ -1142,7 +1171,7 @@ impl Model {
             .into_iter()
             .map(SharedString::from)
             .collect();
-        s.set_recents(model(recents));
+        s.set_recents(keep(&self.recent_rows, recents));
         let rows: Vec<Suggest> = self
             .suggestions
             .iter()
@@ -1164,7 +1193,7 @@ impl Model {
                 },
             })
             .collect();
-        s.set_suggestions(model(rows));
+        s.set_suggestions(keep(&self.suggest_rows, rows));
         // br2-video (WB7c): full screen, and the controls once the page reports its media
         let full = self.showing_web && self.live.fullscreen;
         s.set_fullscreen(full);
@@ -1323,6 +1352,22 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
 }
 
+/// `rows` in a model that lives across `show`s, reset only when they change: a new model (or a reset) makes every
+/// row again, so a row pressed then is gone before the finger lifts and its tap is lost. For lists set on every event.
+/// Changed rows of the same count are updated in place, which keeps their items (a download's progress).
+fn keep<T: Clone + PartialEq + 'static>(m: &Rc<VecModel<T>>, rows: Vec<T>) -> ModelRc<T> {
+    if m.row_count() == rows.len() {
+        for (i, r) in rows.into_iter().enumerate() {
+            if m.row_data(i).as_ref() != Some(&r) {
+                m.set_row_data(i, r);
+            }
+        }
+    } else {
+        m.set_vec(rows);
+    }
+    ModelRc::from(m.clone())
+}
+
 /// An address as the suggestions list shows it: no scheme.
 fn bare(url: &str) -> &str {
     url.trim_start_matches("https://")
@@ -1354,9 +1399,10 @@ fn run() -> Result<(), i32> {
     ui.global::<BrowserState>().set_shortcuts(model(tiles));
     ui.global::<BrowserState>()
         .set_login_can_save(neoweb_core::passwords::PASSWORDS_ENABLED);
-    let mut m = Model::default();
-    m.lib = library::Library::load();
-    m.desktop = m.lib.settings.desktop_site;
+    let mut m = Model {
+        lib: library::Library::load(),
+        ..Model::default()
+    };
     m.tabs.open(START);
     m.show(&ui);
     let actions = Rc::new(RefCell::new(VecDeque::new()));

@@ -202,13 +202,15 @@ fn ui4_boards() {
     s.take_acts();
     s.tap(100.0, 262.0); // Desktop site by default (the row)
     s.tap(321.0, 368.0); // JavaScript's switch
-    s.tap(100.0, 538.0); // Clear browsing data
-    s.tap(321.0, 602.0); // allow unsafe certificates
+    s.tap(321.0, 440.0); // Play in background tabs' switch
+    s.tap(100.0, 610.0); // Clear browsing data
+    s.tap(321.0, 674.0); // allow unsafe certificates
     assert_eq!(
         s.take_acts(),
         acts(&[
             ("set-desktop", 1),
             ("set-js", 0),
+            ("set-bg-media", 1),
             ("set-clear", 0),
             ("set-unsafe", 1)
         ])
@@ -221,7 +223,7 @@ fn ui4_boards() {
     assert_eq!(s.take_acts(), acts(&[("set-engine", 1)]));
     // Cookies: Allow all is the first of two
     s.draw_at(GESTURES);
-    s.tap(100.0, 474.0);
+    s.tap(100.0, 546.0);
     s.draw_at(GESTURES);
     s.tap(180.0, 679.0 - 12.0 - 2.0 * 56.0 + 28.0);
     assert_eq!(s.take_acts(), acts(&[("set-cookies", 0)]));
@@ -232,6 +234,12 @@ fn ui4_boards() {
     s.tap(180.0, 679.0 - 12.0 - 3.0 * 56.0 + 28.0);
     assert_eq!(s.take_acts(), acts(&[("set-text-size", 3)]));
     s.draw_at(GESTURES);
+    // About NEOWEB (Settings' last row): a screen of its own; Back returns to Settings
+    s.ui.invoke_show_library(5);
+    s.shoot_at("br2-about", GESTURES);
+    back(&s);
+    assert_eq!(st.get_library(), 4);
+    assert!(s.take_acts().is_empty());
     back(&s);
     assert_eq!(s.take_acts(), acts(&[("library-back", 0)]));
     assert_eq!(st.get_library(), 0);

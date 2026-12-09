@@ -3,6 +3,7 @@
 //! kept in NEOWEB's private folder, shown in the library views, and the downloads' shade entries.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use e32::fs::{File, Fs, mode};
@@ -13,7 +14,7 @@ use neoweb_core::library::{
 };
 use neoweb_proto::{Command, DownloadOp, DownloadState, Event};
 use neoweb_ui::{BookmarkRow, BrowserApp, BrowserState, DownloadRow, HistoryRow};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, VecModel};
 
 /// NEOWEB's private folder (SID 0xE0007001).
 pub const DIR: &str = "C:\\Private\\e0007001\\";
@@ -97,6 +98,17 @@ pub struct Library {
     /// last progress per download: (model id, bytes, ms) for the rate
     rates: Vec<(u32, u64, u64, u64)>,
     dirty: [bool; 4],
+    /// the views' rows on the UI, kept across `show`s (`crate::keep`: a tap survives a download's progress)
+    rows: Rows,
+}
+
+#[derive(Default)]
+struct Rows {
+    folders: Rc<VecModel<BookmarkRow>>,
+    bookmarks: Rc<VecModel<BookmarkRow>>,
+    history: Rc<VecModel<HistoryRow>>,
+    downloading: Rc<VecModel<DownloadRow>>,
+    downloaded: Rc<VecModel<DownloadRow>>,
 }
 
 impl Library {
@@ -200,8 +212,8 @@ impl Library {
                 .and_then(|f| self.bookmarks.folder(f))
                 .map_or("".into(), |f| f.name.as_str().into()),
         );
-        s.set_bookmark_folders(crate::model(folders));
-        s.set_bookmarks(crate::model(marks));
+        s.set_bookmark_folders(crate::keep(&self.rows.folders, folders));
+        s.set_bookmarks(crate::keep(&self.rows.bookmarks, marks));
         let rows: Vec<HistoryRow> = self
             .history
             .rows(now(), &query)
@@ -227,7 +239,7 @@ impl Library {
                 }
             })
             .collect();
-        s.set_history_rows(crate::model(rows));
+        s.set_history_rows(crate::keep(&self.rows.history, rows));
         let (going, done) = self.downloads.sections();
         let dl = |d: &library::Download| DownloadRow {
             name: d.name.as_str().into(),
@@ -245,14 +257,21 @@ impl Library {
             },
             progress: d.fraction(),
         };
-        s.set_downloading(crate::model(going.into_iter().map(dl).collect()));
-        s.set_downloaded(crate::model(done.into_iter().map(dl).collect()));
+        s.set_downloading(crate::keep(
+            &self.rows.downloading,
+            going.into_iter().map(dl).collect(),
+        ));
+        s.set_downloaded(crate::keep(
+            &self.rows.downloaded,
+            done.into_iter().map(dl).collect(),
+        ));
         let st = &self.settings;
         s.set_settings_engine(st.engine as i32);
         s.set_settings_text_size(i32::from(st.text_size));
         s.set_settings_cookies(st.cookies as i32);
         s.set_settings_desktop(st.desktop_site);
         s.set_settings_js(st.javascript);
+        s.set_settings_bg_media(st.background_media);
         s.set_settings_unsafe(st.allow_unsafe_certs);
     }
 
@@ -423,6 +442,8 @@ impl Library {
                 };
                 out.push(self.prefs());
             }
+            // NEOWEB pauses a tab it leaves unless this is on (closing always stops: the servo fork)
+            "set-bg-media" => self.settings.background_media = i != 0,
             // B10: read by WB6's certificate errors
             "set-unsafe" => self.settings.allow_unsafe_certs = i != 0,
             _ => return Then::Nothing,

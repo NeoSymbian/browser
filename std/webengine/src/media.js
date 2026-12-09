@@ -38,10 +38,11 @@
   addEventListener('fullscreenchange', () => report(true), true);
   // NEOWEB's MediaOp: 0 play, 1 pause, 2 seek to v ms, 3 volume v (0 mutes)
   window.__neoweb_media = (op, v) => {
+    // a pause is for the whole page (a tab left or closed, NEOWEB hidden), not just the picked element
+    if (op === 1) return document.querySelectorAll('video,audio').forEach(e => e.pause());
     const m = pick();
     if (!m) return;
     if (op === 0) m.play().catch(() => {});
-    else if (op === 1) m.pause();
     else if (op === 2) m.currentTime = v / 1000;
     else if (op === 3) {
       m.muted = v === 0;

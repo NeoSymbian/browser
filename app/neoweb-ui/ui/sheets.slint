@@ -564,8 +564,10 @@ component Tile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> on;
+    in property <bool> enabled: true;
     callback clicked;
     height: 74 * Theme.dp;
+    opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: label;
     Rectangle {
@@ -597,6 +599,7 @@ component Tile inherits Rectangle {
     }
 
     t := TouchArea {
+        enabled: root.enabled;
         clicked => {
             root.clicked();
         }
@@ -608,6 +611,8 @@ component Tiles inherits Rectangle {
     in property <[{icon: image, label: string}]> tiles;
     in property <int> first;
     in property <bool> desktop-site;
+    // Find in page, Share and Copy link (1-3) need a page
+    in property <bool> has-page: true;
     callback chosen(int);
     property <length> cell: (self.width - 24 * Theme.dp) / 4;
     height: Math.ceil(self.tiles.length / 4) * 84 * Theme.dp - 10 * Theme.dp;
@@ -618,6 +623,7 @@ component Tiles inherits Rectangle {
         icon: t.icon;
         label: t.label;
         on: root.first + i == 4 && root.desktop-site;
+        enabled: root.has-page || root.first + i < 1 || root.first + i > 3;
         clicked => {
             root.chosen(root.first + i);
         }
@@ -628,6 +634,7 @@ component Tiles inherits Rectangle {
 // 5 Bookmarks, 6 History, 7 Downloads, 8 Settings. A tile closes the panel.
 export component OptionsSheet inherits Sheet {
     in property <bool> desktop-site;
+    in property <bool> has-page: true;
     callback chosen(int);
     // the kit's handle takes 6 dp more than the board's; this first label gives them back
     Section {
@@ -638,6 +645,7 @@ export component OptionsSheet inherits Sheet {
     Tiles {
         first: 0;
         desktop-site: root.desktop-site;
+        has-page: root.has-page;
         tiles: [
             { icon: @image-url("@neoui/icons/sys/add.svg"), label: "New tab" },
             { icon: @image-url("@neoui/icons/sys/search.svg"), label: "Find in page" },
@@ -933,7 +941,7 @@ export component SiteInfoSheet inherits Sheet {
         icon: root.secure ? @image-url("@neoui/icons/sys/lock.svg") : @image-url("@neoui/icons/sys/info.svg");
         tint: root.secure ? Theme.ok : #ff6b6f;
         title: root.secure ? "Connection is secure" : "Connection is not secure";
-        detail: !root.secure ? "What you send to this site could be seen by others." : !root.checked ? "Checking…" : root.error != "" ? root.error : "What you send and receive is encrypted (" + root.tls + ").";
+        detail: !root.secure ? (root.error != "" ? root.error : "What you send to this site could be seen by others.") : !root.checked ? "Checking…" : root.error != "" ? root.error : "What you send and receive is encrypted (" + root.tls + ").";
     }
     if root.secure: InfoRow {
         line: true;

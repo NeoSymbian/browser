@@ -234,8 +234,32 @@ component SettingRow inherits Row {
     }
 }
 
+// About NEOWEB's lines (Settings › About): a title and its text, no action
+component AboutRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    padding-left: 16 * Theme.dp;
+    padding-right: 16 * Theme.dp;
+    padding-top: 14 * Theme.dp;
+    padding-bottom: 14 * Theme.dp;
+    spacing: 3 * Theme.dp;
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: Theme.font-body;
+        font-weight: 500;
+    }
+
+    Text {
+        text: root.detail;
+        color: Theme.text-dim;
+        font-size: Theme.font-label;
+        wrap: word-wrap;
+    }
+}
+
 export component LibraryView inherits Rectangle {
-    // 0 none, 1 Bookmarks, 2 History, 3 Downloads, 4 Settings
+    // 0 none, 1 Bookmarks, 2 History, 3 Downloads, 4 Settings, 5 About NEOWEB (from Settings)
     in-out property <int> screen;
     // Bookmarks: the folder shown ("" = the top level, with the Folders section)
     in property <string> folder;
@@ -251,6 +275,7 @@ export component LibraryView inherits Rectangle {
     in property <int> cookies: 1;
     in-out property <bool> desktop;
     in-out property <bool> javascript: true;
+    in-out property <bool> background-media;
     in-out property <bool> unsafe-certs;
     callback act(string, int);
     visible: root.screen != 0;
@@ -279,6 +304,10 @@ export component LibraryView inherits Rectangle {
 
     // ← or Back: up from a folder (the app shows the top level), else close
     function back() {
+        if root.screen == 5 {
+            root.screen = 4;
+            return;
+        }
         if root.screen != 1 || root.folder == "" {
             root.show(0);
         }
@@ -298,14 +327,14 @@ export component LibraryView inherits Rectangle {
         y: 0;
         has-back: true;
         alt: true;
-        title: root.screen == 1 ? (root.folder != "" ? root.folder : "Bookmarks") : root.screen == 2 ? "History" : root.screen == 3 ? "Downloads" : "Settings";
+        title: root.screen == 1 ? (root.folder != "" ? root.folder : "Bookmarks") : root.screen == 2 ? "History" : root.screen == 3 ? "Downloads" : root.screen == 5 ? "About NEOWEB" : "Settings";
         title-font: root.screen == 1 && root.folder != "" ? "DejaVu Sans" : "";
         search: root.screen == 1 || root.screen == 2;
         search-first: true;
         search-placeholder: root.screen == 1 ? "Search bookmarks" : "Search history";
         tap-to-top: false;
         actions: root.screen == 1 && root.folder == "" ? [{ icon: @image-url("@neoui/icons/sys/add.svg"), label: "New folder" }] : [];
-        menu: root.screen == 3 ? ["Clear the list", "Settings"] : root.screen == 4 ? [] : ["Settings"];
+        menu: root.screen == 3 ? ["Clear the list", "Settings"] : root.screen >= 4 ? [] : ["Settings"];
         query <=> root.query;
         back => {
             root.back();
@@ -624,6 +653,19 @@ export component LibraryView inherits Rectangle {
                         root.act("set-js", on ? 1 : 0);
                     }
                 }
+                SettingRow {
+                    title: "Play in background tabs";
+                    detail: root.background-media ? "Video and audio go on in a tab you leave" : "A tab you leave pauses";
+                    has-switch: true;
+                    on <=> root.background-media;
+                    tap => {
+                        root.background-media = !root.background-media;
+                        root.act("set-bg-media", root.background-media ? 1 : 0);
+                    }
+                    toggled(on) => {
+                        root.act("set-bg-media", on ? 1 : 0);
+                    }
+                }
                 SectionHeader {
                     text: "Privacy";
                 }
@@ -662,8 +704,26 @@ export component LibraryView inherits Rectangle {
                     title: "About NEOWEB";
                     detail: "Servo 0.8.0 · NEOWEB.EXE";
                     tap => {
-                        root.act("set-about", 0);
+                        root.screen = 5;
                     }
+                }
+            }
+            if root.screen == 5: VerticalLayout {
+                AboutRow {
+                    title: "NEOWEB";
+                    detail: "The NeoSymbian browser: NEOWEB.EXE (the window) and NEOWEBE.EXE (the engine)";
+                }
+                AboutRow {
+                    title: "Engine";
+                    detail: "Servo 0.8.0 · WebRender in software · SpiderMonkey, interpreter only";
+                }
+                AboutRow {
+                    title: "Media";
+                    detail: "H.264, VP8, VP9, AAC, Vorbis, Opus in software; Media Source Extensions";
+                }
+                AboutRow {
+                    title: "Licences";
+                    detail: "NEOWEB GPL-3.0 (Slint) · Servo MPL-2.0 · NeoSymbian Apache-2.0";
                 }
             }
         }

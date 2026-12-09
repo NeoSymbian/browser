@@ -715,6 +715,8 @@ pub struct Settings {
     pub cookies: Cookies,
     /// B10: certificate errors offer "Open the site anyway (unsafe)".
     pub allow_unsafe_certs: bool,
+    /// A tab left for another keeps playing its media (off: leaving it pauses; closing always stops it).
+    pub background_media: bool,
 }
 
 impl Default for Settings {
@@ -726,6 +728,7 @@ impl Default for Settings {
             javascript: true,
             cookies: Cookies::BlockThirdParty,
             allow_unsafe_certs: false,
+            background_media: false,
         }
     }
 }
@@ -752,6 +755,7 @@ impl Settings {
             &mut out,
             &["allow-unsafe-certs", b(self.allow_unsafe_certs)],
         );
+        line(&mut out, &["background-media", b(self.background_media)]);
         out
     }
 
@@ -781,6 +785,7 @@ impl Settings {
                 ("desktop-site", Some(f)) => s.desktop_site = f,
                 ("javascript", Some(f)) => s.javascript = f,
                 ("allow-unsafe-certs", Some(f)) => s.allow_unsafe_certs = f,
+                ("background-media", Some(f)) => s.background_media = f,
                 _ => {}
             }
         }
@@ -1006,6 +1011,7 @@ mod tests {
             javascript: false,
             cookies: Cookies::AllowAll,
             allow_unsafe_certs: true,
+            background_media: true,
         };
         assert_eq!(Settings::decode(&t.encode()), t);
         let bad = "engine\tAltaVista\ntext-size\t400\njavascript\tyes\ncolour\tred\nlonely\n";

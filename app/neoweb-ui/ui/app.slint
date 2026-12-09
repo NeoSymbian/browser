@@ -126,6 +126,7 @@ export global BrowserState {
     in property <int> settings-cookies: 1;
     in-out property <bool> settings-desktop;
     in-out property <bool> settings-js: true;
+    in-out property <bool> settings-bg-media;
     in-out property <bool> settings-unsafe;
     // br2-cert-error / br2-offline (UI5): the error page's host and texts (neoweb-core safety)
     in property <string> error-host;
@@ -860,6 +861,7 @@ export component BrowserApp inherits Window {
         cookies: BrowserState.settings-cookies;
         desktop <=> BrowserState.settings-desktop;
         javascript <=> BrowserState.settings-js;
+        background-media <=> BrowserState.settings-bg-media;
         unsafe-certs <=> BrowserState.settings-unsafe;
         act(a, v) => {
             BrowserState.act(a, v);
@@ -909,8 +911,6 @@ export component BrowserApp inherits Window {
         multiple: BrowserState.select-multiple;
         max-list-h: root.height * 0.6;
         picked(i) => {
-            if !BrowserState.select-multiple {
-                }
             BrowserState.act("select", i);
         }
         done => {
@@ -956,6 +956,7 @@ export component BrowserApp inherits Window {
 
     options := OptionsSheet {
         desktop-site: BrowserState.desktop-site;
+        has-page: BrowserState.page != 0;
         chosen(i) => {
             BrowserState.act("option", i);
         }
