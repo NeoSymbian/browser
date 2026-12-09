@@ -2,7 +2,7 @@
 //! Sign-ins on the engine's side (B11, browser WB8e): the page script that reports a sent sign-in form, the password
 //! store in the engine's private folder (format: `neoweb_core::passwords`), and the fill into a sign-in form.
 //!
-//! The store is only read and written while `PASSWORDS_ENABLED` is on (off until the owner confirms it); off, the
+//! The store is only read and written while `PASSWORDS_ENABLED` is on (on since WB9, not encrypted yet); off, the
 //! script reports the user name alone and nothing is filled.
 
 use neoweb_core::passwords::{Login, PASSWORDS_ENABLED, PATH, Passwords};
@@ -28,6 +28,11 @@ fn load() -> Passwords {
     std::fs::read_to_string(PATH)
         .map(|t| Passwords::decode(&t))
         .unwrap_or_default()
+}
+
+/// `login` is already in the store as it is: no Save password offer.
+pub fn known(login: &Login) -> bool {
+    PASSWORDS_ENABLED && load().has(login)
 }
 
 /// Save password's Save: keep `login` (an empty password, from a store that was off, is not kept).
@@ -61,10 +66,11 @@ pub fn fill_script(view: &WebView) -> Option<String> {
   const a = document.activeElement;
   if (!a || a.tagName != 'INPUT') return;
   const f = a.form || document, pw = f.querySelector('input[type=password]');
+  if (!pw) return;
   const user = [...f.querySelectorAll('input')].find(i => i !== pw && /^(text|email|tel|)$/.test(i.type));
   const set = (i, v) => {{ i.value = v; i.dispatchEvent(new Event('input', {{bubbles: true}})); i.dispatchEvent(new Event('change', {{bubbles: true}})); }};
   if (user && !user.value && u) set(user, u);
-  if (pw && !pw.value) set(pw, p);
+  if (!pw.value) set(pw, p);
 }})({}, {})"#,
         crate::serve::js_str(&login.user),
         crate::serve::js_str(&login.password)

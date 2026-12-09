@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 
 use crate::library::{line, records};
 
-/// Save stays off until the owner confirms the store (B11): it is plain text in a data-caged folder; encryption with
+/// Save is on (the owner, 2026-12-09, WB9): the store is plain text in the engine's data-caged folder; encryption with
 /// a device key, shared with the Wi-Fi keys, comes later. Off, the engine neither captures nor fills passwords.
-pub const PASSWORDS_ENABLED: bool = false;
+pub const PASSWORDS_ENABLED: bool = true;
 
 /// The store, in NEOWEBE's data cage (SID 0xE0007008).
 pub const PATH: &str = "C:/Private/e0007008/passwords";
@@ -62,6 +62,11 @@ impl Passwords {
         self.list
             .retain(|l| !(l.site == login.site && l.user == login.user));
         self.list.push(login);
+    }
+
+    /// `login` is already saved as it is (no Save password offer for it).
+    pub fn has(&self, login: &Login) -> bool {
+        self.list.contains(login)
     }
 
     /// The site's most recently saved sign-in.
@@ -116,6 +121,8 @@ mod tests {
             p.for_site("github.com"),
             Some(&login("github.com", "ava", "three"))
         );
+        assert!(p.has(&login("github.com", "ava", "three")));
+        assert!(!p.has(&login("github.com", "ava", "one")));
         let back = Passwords::decode(&p.encode());
         assert_eq!(back, p);
         assert_eq!(
