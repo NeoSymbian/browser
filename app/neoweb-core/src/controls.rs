@@ -93,9 +93,47 @@ pub fn picker_filter(accept: &str, photos: bool) -> String {
         .join(",")
 }
 
+/// The history list a long-press of ← or → shows (WB9c): the tab's entries newest first, each as its label (the
+/// title `title` knows for the address, else the address without its scheme), whether it is the page shown, and the
+/// [`neoweb_proto::Command::Go`] steps to it.
+pub fn history_list(
+    current: u32,
+    urls: &[String],
+    title: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, bool, i32)> {
+    (0..urls.len())
+        .rev()
+        .map(|i| {
+            let u = &urls[i];
+            let label = title(u).filter(|t| !t.is_empty()).unwrap_or_else(|| {
+                u.trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .into()
+            });
+            (label, i as u32 == current, i as i32 - current as i32)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_history_list_is_newest_first_with_steps_from_the_shown_page() {
+        let urls: Vec<String> = ["https://a.org/", "http://b.org/x", "https://c.org/"]
+            .map(String::from)
+            .into();
+        let rows = history_list(1, &urls, |u| (u == "https://a.org/").then(|| "A".into()));
+        assert_eq!(
+            rows,
+            [
+                ("c.org/".into(), false, 1),
+                ("b.org/x".into(), true, 0),
+                ("A".into(), false, -1)
+            ]
+        );
+    }
 
     #[test]
     fn back_goes_edit_then_history_then_start_then_shell() {

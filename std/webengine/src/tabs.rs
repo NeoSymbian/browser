@@ -17,6 +17,9 @@ pub struct Tab {
     pub loading: bool,
     /// the error page it shows (UI5), until its next load
     pub error: Option<Event>,
+    /// its session history and the shown entry (1.8's HistoryList)
+    pub history: Vec<String>,
+    pub at: usize,
 }
 
 #[derive(Default)]
@@ -37,6 +40,8 @@ impl Tabs {
             forward: false,
             loading: true,
             error: None,
+            history: Vec::new(),
+            at: 0,
         });
     }
 

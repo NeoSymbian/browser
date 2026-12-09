@@ -72,6 +72,8 @@ enum Control {
     /// a library prompt (new or renamed folder, renamed bookmark), or a bookmark's Move choice (UI4)
     Rename(library::Rename),
     Move(usize),
+    /// the tab's history list (WB9c): each row's steps from the shown page
+    Go(Vec<i32>),
 }
 
 /// A finger held still on the page: a long-press after [`PRESS_MS`] (WB5c).
@@ -646,6 +648,8 @@ impl Model {
             },
             "forward" if !self.showing_web => self.showing_web = !self.live.url.is_empty(),
             "forward" if self.live.forward => return Some(Command::Forward),
+            // a long-press of ← or → (WB9c): the engine answers with the tab's history list
+            "history-list" if self.showing_web => return Some(Command::HistoryList),
             "reload" | "retry" if self.live.crashed => return self.go(ui, self.live.url.clone()),
             "retry" => {
                 // Servo doesn't always report Started for a reload: the error page ends here (review)
@@ -689,6 +693,14 @@ impl Model {
                 }
                 _ => {}
             },
+            "select" if matches!(self.control, Control::Go(_)) => {
+                if let Control::Go(steps) = core::mem::take(&mut self.control)
+                    && let Some(&n) = steps.get(i as usize)
+                    && n != 0
+                {
+                    return Some(Command::Go(n));
+                }
+            }
             "select" if matches!(self.control, Control::Move(_)) => {
                 if let Control::Move(b) = core::mem::take(&mut self.control) {
                     self.lib.moved(b, i.max(0) as usize);
@@ -847,6 +859,26 @@ impl Model {
                     multiple,
                     items,
                 };
+                ui.invoke_show_sheet(2);
+            }
+            Event::HistoryList { current, urls } => {
+                let rows = controls::history_list(current, &urls, |u| {
+                    let visit = self.lib.history.list.iter().rev().find(|v| v.url == u);
+                    visit.map(|v| v.title.clone())
+                });
+                let items: Vec<SelectItem> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (label, shown, _))| SelectItem {
+                        id: n as u32,
+                        label: label.clone(),
+                        disabled: false,
+                        selected: *shown,
+                    })
+                    .collect();
+                s.set_select_rows(select_rows(&items));
+                s.set_select_multiple(false);
+                self.control = Control::Go(rows.into_iter().map(|(.., n)| n).collect());
                 ui.invoke_show_sheet(2);
             }
             Event::FilePick { id, accept, .. } => {
@@ -1750,7 +1782,8 @@ fn run() -> Result<(), i32> {
                             | Event::TabInfo { .. }
                             | Event::Created { .. }
                             | Event::Download { .. }
-                            | Event::SiteInfo { .. }),
+                            | Event::SiteInfo { .. }
+                            | Event::HistoryList { .. }),
                         ) => match m.control(&app, &ui, event) {
                             Some(answer) => connection.send(answer),
                             None => Ok(()),

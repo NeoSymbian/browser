@@ -50,6 +50,8 @@
 //!   engine) and goes in one or more NEXT_EVENT parts ([`parts`], joined by [`Joiner`]), so a `<select>`'s list or a
 //!   long link is no longer cut at [`EVENT_MAX`]. NEOWEB takes only the events of the tab it last showed ([`route`]):
 //!   a late event of another tab is dropped, its frame given back and its control answered as cancelled.
+//!   [`Command::HistoryList`] asks for the shown tab's session history ([`Event::HistoryList`], the list a long-press
+//!   of ← or → shows); [`Command::Go`] goes that many steps back or forward.
 //!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
@@ -232,6 +234,10 @@ pub enum Command {
     VideoShown {
         seq: u32,
     },
+    /// The shown tab's session history: answered with [`Event::HistoryList`] (1.8).
+    HistoryList,
+    /// Go this many steps back (negative) or forward in the shown tab's history (1.8).
+    Go(i32),
 }
 
 /// What [`Command::MediaOp`] does.
@@ -459,6 +465,13 @@ pub enum Event {
     VideoFrame {
         seq: u32,
     },
+    /// The answer to [`Command::HistoryList`] (1.8): the tab's session history, oldest first, and the shown entry's
+    /// index (at most [`HISTORY_LIST_MAX`] entries, addresses cut at 1 KiB: the list is for showing, [`Command::Go`]
+    /// counts steps).
+    HistoryList {
+        current: u32,
+        urls: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,6 +615,8 @@ const EVENT_STR_MAX: usize = EVENT_MAX - 8;
 const EVENT_URL_MAX: usize = COMMAND_STR_MAX;
 /// A `<select>`'s rows in one event (1.8: in parts).
 pub const SELECT_MAX: usize = 64 * 1024;
+/// The entries of [`Event::HistoryList`].
+pub const HISTORY_LIST_MAX: usize = 100;
 
 impl Command {
     pub fn encode(&self) -> Vec<u8> {
@@ -658,6 +673,8 @@ impl Command {
             Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
             Command::Prefs { js, cookies } => w.u8(31).u8(*js as u8).u8(*cookies),
             Command::VideoShown { seq } => w.u8(32).u32(*seq),
+            Command::HistoryList => w.u8(33),
+            Command::Go(n) => w.u8(34).i32(*n),
         }
         .0
     }
@@ -767,6 +784,8 @@ impl Command {
                 cookies: r.u8()?,
             },
             32 => Command::VideoShown { seq: r.u32()? },
+            33 => Command::HistoryList,
+            34 => Command::Go(r.i32()?),
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -943,6 +962,14 @@ impl Event {
                 .u8(m.playing as u8)
                 .u8(m.volume),
             Event::VideoFrame { seq } => w.u8(23).u32(*seq),
+            Event::HistoryList { current, urls } => {
+                let n = urls.len().min(HISTORY_LIST_MAX);
+                let mut w = w.u8(24).u32(*current).u32(n as u32);
+                for u in &urls[..n] {
+                    w = w.str(u, 1024);
+                }
+                w
+            }
         }
         .0
     }
@@ -1091,6 +1118,10 @@ impl Event {
                 volume: r.u8()?,
             }),
             23 => Event::VideoFrame { seq: r.u32()? },
+            24 => Event::HistoryList {
+                current: r.u32()?,
+                urls: r.list(|r| r.str())?,
+            },
             _ => return Err(BadMessage),
         };
         r.end(e)
@@ -1286,6 +1317,8 @@ mod tests {
                 value: 84_000,
             },
             Command::VideoShown { seq: 9 },
+            Command::HistoryList,
+            Command::Go(-3),
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,
@@ -1404,6 +1437,13 @@ mod tests {
             },
             Event::Fullscreen { on: true },
             Event::VideoFrame { seq: 5 },
+            Event::HistoryList {
+                current: 1,
+                urls: vec![
+                    "https://en.wikipedia.org/wiki/Symbian".to_string(),
+                    "https://en.wikipedia.org/wiki/Nokia_N8".to_string(),
+                ],
+            },
             Event::Media(Media {
                 title: "EKA2 boots on the Pixel 3a XL".to_string(),
                 domain: "video.example.org".to_string(),
@@ -1499,6 +1539,16 @@ mod tests {
             panic!()
         };
         assert!(items.len() > 1000 && items.iter().enumerate().all(|(i, it)| it.id == i as u32));
+        // a long session history is cut to fit what NEOWEB joins
+        let e = Event::HistoryList {
+            current: 0,
+            urls: vec![url; 500],
+        };
+        let (_, _, back) = through_parts(3, &e);
+        let Event::HistoryList { urls, .. } = back else {
+            panic!()
+        };
+        assert!(urls.len() == HISTORY_LIST_MAX && urls[0].len() == 1024);
         // a dialog still fits one event
         let b = Event::Dialog {
             id: 1,

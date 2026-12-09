@@ -359,6 +359,10 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_history_changed(&self, view: WebView, entries: Vec<url::Url>, current: usize) {
+        if let Some(t) = self.tabs.borrow_mut().of(&view) {
+            t.history = entries.iter().map(|u| u.to_string()).collect();
+            t.at = current;
+        }
         let e = Event::History {
             back: current > 0,
             forward: current + 1 < entries.len(),
@@ -1018,6 +1022,23 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                         Command::Forward => {
                             view.go_forward(1);
                         }
+                        // the list a long-press of ← or → shows, and a step through it (1.8)
+                        Command::HistoryList => {
+                            let e = delegate.tabs.borrow().get(to.1).map(|t| Event::HistoryList {
+                                current: t.at as u32,
+                                urls: t.history.clone(),
+                            });
+                            if let Some(e) = e {
+                                post(&to, e);
+                            }
+                        }
+                        Command::Go(n) if n < 0 => {
+                            view.go_back(n.unsigned_abs() as usize);
+                        }
+                        Command::Go(n) if n > 0 => {
+                            view.go_forward(n as usize);
+                        }
+                        Command::Go(_) => {}
                         Command::Press { x, y } => press(&view, &to, x, y),
                         Command::Select { op, x, y } => select(&view, &to, op, x, y),
                         Command::Find { text, dir } => find(&view, &to, &text, dir),

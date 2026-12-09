@@ -37,7 +37,7 @@ export struct ShortcutTile {
 }
 
 // What the app's Rust shows; taps come back as act(action, value):
-// "back" "forward" "search" "tabs" "options" (the footer), "address" "site-info" "bookmark" "reload" "stop" (the
+// "back" "forward" "search" "tabs" "options" (the footer; "history-list" a hold of ← or →, WB9c), "address" "site-info" "bookmark" "reload" "stop" (the
 // header), "shortcut" i, "recent" i, "edit-shortcuts" (Edit / Done), "shortcut-remove" i (the start page), "edited" and "go" (typing, Enter in edit mode), "cancel-edit",
 // "suggestion" i, "scroll" dp (the page's offset from its top), "tick" (every 100 ms while loading); the sheets (WB5a):
 // "prompt" 1 OK / 0 Cancel, "select" i (a row), "select-done", "select-cancel", "upload" i (0 Photos, 1 Files,
@@ -175,7 +175,11 @@ component FooterButton inherits Rectangle {
     in property <string> label;
     in property <bool> disabled;
     in property <string> count;
+    // WB9c: a hold of 500 ms is `long` instead of the tap (← and →: the tab's history list)
+    in property <bool> holds;
     callback clicked;
+    callback long();
+    property <bool> fired;
     accessible-role: button;
     accessible-label: label;
     Rectangle {
@@ -207,8 +211,24 @@ component FooterButton inherits Rectangle {
 
     t := TouchArea {
         enabled: !root.disabled;
+        changed pressed => {
+            if self.pressed {
+                root.fired = false;
+            }
+        }
         clicked => {
-            root.clicked();
+            if !root.fired {
+                root.clicked();
+            }
+        }
+    }
+
+    Timer {
+        interval: 500ms;
+        running: root.holds && t.pressed && !root.fired;
+        triggered => {
+            root.fired = true;
+            root.long();
         }
     }
 }
@@ -228,14 +248,18 @@ component BrowserFooter inherits Rectangle {
             icon: @image-url("@neoui/icons/sys/back.svg");
             label: "Back";
             disabled: !BrowserState.can-back;
+            holds: true;
             clicked => { BrowserState.act("back", 0); }
+            long => { BrowserState.act("history-list", 0); }
         }
 
         FooterButton {
             icon: @image-url("icons/forward.svg");
             label: "Forward";
             disabled: !BrowserState.can-forward;
+            holds: true;
             clicked => { BrowserState.act("forward", 0); }
+            long => { BrowserState.act("history-list", 0); }
         }
 
         FooterButton {
