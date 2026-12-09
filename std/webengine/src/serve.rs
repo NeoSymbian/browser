@@ -24,7 +24,7 @@ use e32::server::{Message, Server, Service};
 use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
-    Command, DialogKind, Event, FrameHeader, Load, MediaOp, PageErrorKind, PressKind, Rect, SelectItem,
+    Command, DialogKind, Event, FrameHeader, Load, MediaOp, NO_TAB, PageErrorKind, PressKind, Rect, SelectItem,
     SelectOp, TouchKind, func,
 };
 use servo::{
@@ -53,7 +53,8 @@ const KERR_IN_USE: i32 = -14;
 #[derive(Default)]
 struct Shared {
     cmds: VecDeque<Command>,
-    events: VecDeque<Event>,
+    /// encoded NEXT_EVENT parts (1.8)
+    events: VecDeque<Vec<u8>>,
     /// The session's outstanding NEXT_EVENT.
     held: Option<Message>,
     /// Sessions open; the engine exits when the last one closes.
@@ -64,18 +65,18 @@ struct Shared {
 }
 
 impl Shared {
-    /// Deliver `e` to the held NEXT_EVENT, or queue it.
-    fn post(&mut self, e: Event) {
-        match self.held.take() {
-            Some(m) => complete_event(m, &e),
-            None => self.events.push_back(e),
+    /// Deliver `e`, about `tab` (1.8), to the held NEXT_EVENT, or queue it; its later parts are queued.
+    fn post(&mut self, tab: u32, e: Event) {
+        let mut parts = neoweb_proto::parts(tab, &e).into_iter();
+        if let Some(m) = self.held.take() {
+            complete_event(m, &parts.next().unwrap_or_default());
         }
+        self.events.extend(parts);
     }
 }
 
-fn complete_event(m: Message, e: &Event) {
-    let b = e.encode();
-    match m.write8(0, &b, 0) {
+fn complete_event(m: Message, b: &[u8]) {
+    match m.write8(0, b, 0) {
         Ok(()) => m.complete(b.len() as i32),
         Err(err) => m.complete(err),
     }
@@ -112,8 +113,8 @@ impl Engine {
             rows: rows as usize,
             turn: if turn == 1 { media_neo::surface::Turn::Quarter } else { media_neo::surface::Turn::None },
         };
-        let shared = self.shared.clone();
-        let told: media_neo::surface::Told = Box::new(move |seq| post(&shared, Event::VideoFrame { seq }));
+        let to = (self.shared.clone(), NO_TAB);
+        let told: media_neo::surface::Told = Box::new(move |seq| post(&to, Event::VideoFrame { seq }));
         media_neo::surface::set(Some((surface, Box::new(SendChunk(chunk)), told)));
         // the page stops painting: wake the loop so a pending paint sees it
         self.waker.wake();
@@ -162,7 +163,7 @@ impl Service for Engine {
             func::NEXT_EVENT => {
                 let mut s = self.shared.lock().unwrap();
                 match s.events.pop_front() {
-                    Some(e) => complete_event(m, &e),
+                    Some(b) => complete_event(m, &b),
                     // shortcut: one held request for the whole engine (one NEOWEB); per-session queues if a second
                     // client ever connects
                     None if s.held.is_some() => m.complete(KERR_IN_USE),
@@ -217,8 +218,13 @@ struct Delegate {
 }
 
 impl Delegate {
-    fn post(&self, e: Event) {
-        self.shared.lock().unwrap().post(e);
+    fn post(&self, tab: u32, e: Event) {
+        self.shared.lock().unwrap().post(tab, e);
+    }
+
+    /// `view`'s tab, for its events (1.8).
+    fn tab(&self, view: &WebView) -> u32 {
+        self.tabs.borrow_mut().of(view).map_or(NO_TAB, |t| t.id)
     }
 }
 
@@ -303,17 +309,17 @@ fn keyboard_mode(t: InputMethodType) -> u8 {
 }
 
 impl Delegate {
-    /// A thread-safe way to post events (downloads run on their own threads).
-    fn poster(&self) -> crate::downloads::Post {
+    /// A thread-safe way to post events about `tab` (downloads run on their own threads).
+    fn poster(&self, tab: u32) -> crate::downloads::Post {
         let shared = self.shared.clone();
-        Arc::new(move |e| shared.lock().unwrap().post(e))
+        Arc::new(move |e| shared.lock().unwrap().post(tab, e))
     }
 
     /// A page event of `view`: the shown tab's as is, another tab's as TabInfo (WB5c).
     fn page(&self, view: &WebView, e: Event) {
         let routed = self.tabs.borrow_mut().route(view, e);
-        if let Some(e) = routed {
-            self.post(e);
+        if let Some((tab, e)) = routed {
+            self.post(tab, e);
         }
     }
 
@@ -383,19 +389,20 @@ impl WebViewDelegate for Delegate {
         tabs.add(tab, view);
         let events = tabs.show(tab);
         drop(tabs);
-        self.post(Event::Created { tab, opener });
+        self.post(tab, Event::Created { tab, opener });
         for e in events {
-            self.post(e);
+            self.post(tab, e);
         }
         self.frame_ready.set(true);
     }
 
     fn notify_crashed(&self, _: WebView, reason: String, _backtrace: Option<String>) {
         println!("neowebe: crashed: {reason}");
-        self.post(Event::Crashed(reason));
+        self.post(NO_TAB, Event::Crashed(reason));
     }
 
     fn show_embedder_control(&self, view: WebView, control: EmbedderControl) {
+        let tab = self.tab(&view);
         let mut c = self.controls.borrow_mut();
         let ctl = control.id();
         let event = match control {
@@ -482,17 +489,17 @@ impl WebViewDelegate for Delegate {
             EmbedderControl::ContextMenu(_) | EmbedderControl::ColorPicker(_) => return,
         };
         drop(c);
-        self.post(event);
+        self.post(tab, event);
     }
 
-    fn hide_embedder_control(&self, _: WebView, id: EmbedderControlId) {
+    fn hide_embedder_control(&self, view: WebView, id: EmbedderControlId) {
         let mut c = self.controls.borrow_mut();
         // dropping it answers with Servo's default; a late hide can't close a newer field's keyboard (ids differ)
         c.open.retain(|(_, ctl, _)| *ctl != Some(id));
         if c.ime == Some(id) {
             c.ime = None;
             drop(c);
-            self.post(Event::Keyboard { mode: 0 });
+            self.post(self.tab(&view), Event::Keyboard { mode: 0 });
         }
     }
 
@@ -543,20 +550,20 @@ impl WebViewDelegate for Delegate {
                 }
                 let id = c.add(None, Pending::Login(login));
                 drop(c);
-                self.post(Event::Login { id, user });
+                self.post(self.tab(&view), Event::Login { id, user });
             }
         } else if let Some(url) = message.strip_prefix(DOWNLOAD_MARK)
             && url.starts_with("http")
             // only right after the user touched the page: a page's own console line is no download (review #7)
             && LAST_TAP.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
-            self.downloads.borrow_mut().start(url, self.poster());
+            self.downloads.borrow_mut().start(url, self.poster(NO_TAB));
         }
     }
 
-    fn request_unload(&self, _: WebView, request: AllowOrDenyRequest) {
+    fn request_unload(&self, view: WebView, request: AllowOrDenyRequest) {
         let id = self.controls.borrow_mut().add(None, Pending::Unload(request));
-        self.post(Event::Dialog {
+        self.post(self.tab(&view), Event::Dialog {
             id,
             kind: DialogKind::Unload,
             text: "Leave this page? Changes you made may not be saved.".into(),
@@ -567,16 +574,16 @@ impl WebViewDelegate for Delegate {
 
 /// The page's clipboard is the shell's (through NEOWEB).
 impl ClipboardDelegate for Delegate {
-    fn get_text(&self, _: WebView, request: StringRequest) {
+    fn get_text(&self, view: WebView, request: StringRequest) {
         let id = self
             .controls
             .borrow_mut()
             .add(None, Pending::Clipboard(request));
-        self.post(Event::ClipboardGet { id });
+        self.post(self.tab(&view), Event::ClipboardGet { id });
     }
 
-    fn set_text(&self, _: WebView, text: String) {
-        self.post(Event::ClipboardSet(text));
+    fn set_text(&self, view: WebView, text: String) {
+        self.post(self.tab(&view), Event::ClipboardSet(text));
     }
 }
 
@@ -891,7 +898,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         }
         let events = delegate.tabs.borrow_mut().show(tab);
         for e in events {
-            delegate.post(e);
+            delegate.post(tab, e);
         }
     };
     println!("neowebe: serving");
@@ -915,7 +922,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             match cmd {
                 // 1.1's single page: tab 0 (a 1.2 NEOWEB opens tabs)
                 Command::Load(u) | Command::Open { url: u, .. } if url::Url::parse(&u).is_err() => {
-                    delegate.post(Event::Crashed(format!("{u}: not an address")));
+                    delegate.post(NO_TAB, Event::Crashed(format!("{u}: not an address")));
                 }
                 Command::Load(u) => open(shown.unwrap_or(0), url::Url::parse(&u).ok(), size),
                 Command::Open { tab, url } => {
@@ -928,7 +935,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 }
                 Command::Close { tab } => delegate.tabs.borrow_mut().close(tab),
                 Command::Download { url } => {
-                    delegate.downloads.borrow_mut().start(&url, delegate.poster())
+                    delegate.downloads.borrow_mut().start(&url, delegate.poster(NO_TAB))
                 }
                 Command::Zoom(p) => {
                     zoom.set(p.clamp(50, 300) as f32 / 100.0);
@@ -947,7 +954,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     servo.network_manager().clear_cache();
                 }
                 Command::DownloadOp { id, op } => {
-                    delegate.downloads.borrow_mut().op(id, op, delegate.poster())
+                    delegate.downloads.borrow_mut().op(id, op, delegate.poster(NO_TAB))
                 }
                 // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6
                 Command::Prefs { js, cookies } => {
@@ -994,6 +1001,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                         continue; // nothing to act on before the first page
                     };
                     drop(tabs);
+                    // the answers name the tab asked (1.8)
+                    let to = (shared.clone(), shown.unwrap_or(NO_TAB));
                     match cmd {
                         Command::Reload => {
                             // Servo doesn't always report Started for a reload: the error page ends here (review)
@@ -1009,9 +1018,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                         Command::Forward => {
                             view.go_forward(1);
                         }
-                        Command::Press { x, y } => press(&view, &shared, x, y),
-                        Command::Select { op, x, y } => select(&view, &shared, op, x, y),
-                        Command::Find { text, dir } => find(&view, &shared, &text, dir),
+                        Command::Press { x, y } => press(&view, &to, x, y),
+                        Command::Select { op, x, y } => select(&view, &to, op, x, y),
+                        Command::Find { text, dir } => find(&view, &to, &text, dir),
                         // only our certificate page defines it (resources.rs); NEOWEB sends it only with B10 on
                         Command::AllowCert => {
                             if let Some(t) = delegate.tabs.borrow_mut().of(&view) {
@@ -1028,7 +1037,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                                     .site_data_manager()
                                     .cookies_for_url(url.clone(), CookieSource::HTTP)
                                     .len() as u32;
-                                crate::siteinfo::site_info(&url, cookies, delegate.poster());
+                                crate::siteinfo::site_info(&url, cookies, delegate.poster(to.1));
                             }
                         }
                         Command::ClearSite => {
@@ -1101,7 +1110,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 check(&"after copy");
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.held[i] = Some(buffers.seq);
-                delegate.post(Event::Frame {
+                delegate.post(delegate.tabs.borrow().shown.unwrap_or(NO_TAB), Event::Frame {
                     seq: buffers.seq,
                     buffer: i as u8,
                     width: w,
@@ -1190,8 +1199,11 @@ fn text(v: Option<&JSValue>) -> String {
     }
 }
 
-fn post(shared: &SharedRef, e: Event) {
-    shared.lock().unwrap().post(e);
+/// Where a page's answer goes: the shared queue and the tab asked (1.8).
+type To = (SharedRef, u32);
+
+fn post(to: &To, e: Event) {
+    to.0.lock().unwrap().post(to.1, e);
 }
 
 
@@ -1263,7 +1275,7 @@ fn drag_select(view: &WebView, anchor: (i32, i32), to: (i32, i32)) {
 }
 
 /// A long-press: a link or image for the menu, or the word under it selected (a double click).
-fn press(view: &WebView, shared: &SharedRef, x: i32, y: i32) {
+fn press(view: &WebView, shared: &To, x: i32, y: i32) {
     let shared = shared.clone();
     let v2 = view.clone();
     view.evaluate_javascript(&format!("__neoweb.press({x},{y})"), move |r| {
@@ -1292,7 +1304,7 @@ fn press(view: &WebView, shared: &SharedRef, x: i32, y: i32) {
 }
 
 /// Select the word at (x, y) with a double click (Servo's word segmentation), then report the selection.
-fn select_word(view: &WebView, shared: SharedRef, x: i32, y: i32) {
+fn select_word(view: &WebView, shared: To, x: i32, y: i32) {
     for _ in 0..2 {
         mouse(view, Some(MouseButtonAction::Down), x, y);
         mouse(view, Some(MouseButtonAction::Up), x, y);
@@ -1303,7 +1315,7 @@ fn select_word(view: &WebView, shared: SharedRef, x: i32, y: i32) {
     defer_ms(200, move || select_word_done(&view, shared, x, y));
 }
 
-fn select_word_done(view: &WebView, shared: SharedRef, x: i32, y: i32) {
+fn select_word_done(view: &WebView, shared: To, x: i32, y: i32) {
     view.evaluate_javascript(
         "[getSelection().toString().length, devicePixelRatio]",
         move |r| {
@@ -1335,7 +1347,7 @@ fn select_word_done(view: &WebView, shared: SharedRef, x: i32, y: i32) {
     );
 }
 
-fn select(view: &WebView, shared: &SharedRef, op: SelectOp, x: i32, y: i32) {
+fn select(view: &WebView, shared: &To, op: SelectOp, x: i32, y: i32) {
     let shared = shared.clone();
     if op == SelectOp::Copy {
         view.evaluate_javascript("__neoweb.text()", move |r| {
@@ -1380,7 +1392,7 @@ fn select(view: &WebView, shared: &SharedRef, op: SelectOp, x: i32, y: i32) {
     }
 }
 
-fn find(view: &WebView, shared: &SharedRef, q: &str, dir: i32) {
+fn find(view: &WebView, shared: &To, q: &str, dir: i32) {
     let shared = shared.clone();
     view.evaluate_javascript(&format!("__neoweb.find({},{dir})", js_str(q)), move |r| {
         let v = items(&r);
