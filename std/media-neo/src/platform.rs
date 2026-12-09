@@ -6,6 +6,8 @@
 pub const VIDEO_CPU: usize = 7;
 pub const AUDIO_CPU: usize = 5;
 pub const DEMUX_CPU: usize = 4;
+/// WB7c's direct path: the converter (the other A75), so a picture converts while the next one decodes.
+pub const CONVERT_CPU: usize = 6;
 /// The boost asked for each time, renewed every second while playing.
 pub const BOOST_MS: usize = 2000;
 

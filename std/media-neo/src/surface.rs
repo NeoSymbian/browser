@@ -3,10 +3,15 @@
 //! (`neoweb_proto::func::SURFACE`) and the playing video converts each picture straight into it at the screen's size
 //! and turn, skipping WebRender, SWGL and both frame copies. The engine tells NEOWEB to show each one and waits for its
 //! answer before writing the surface again, so the shell never copies a half-written picture.
+//!
+//! A converter thread on its own A75 does the conversion (28 ms for 720p in landscape), so the video thread decodes
+//! the next picture meanwhile: on one thread the two came to ~10 fps (Pixel, 2026-12-09).
 
 use std::any::Any;
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use neo_format_media::av::video::Frame;
 use neo_format_media::av::yuv;
@@ -41,6 +46,18 @@ pub type Told = Box<dyn Fn(u32) + Send>;
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 static SHOWN: Condvar = Condvar::new();
+/// The last conversion's time, for the video thread's verdicts.
+static CONVERT_US: AtomicI64 = AtomicI64::new(0);
+/// The last picture drawn here: once the path ends (the controls came back, a pause), the page shows it inline.
+static LAST: Mutex<Option<Frame>> = Mutex::new(None);
+
+/// The picture last drawn into the surface, once the direct path has ended (taken once).
+pub(crate) fn left_over() -> Option<Frame> {
+    if active() {
+        return None;
+    }
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 fn target() -> MutexGuard<'static, Option<Target>> {
     TARGET.lock().unwrap_or_else(|e| e.into_inner())
@@ -76,23 +93,49 @@ pub fn shown(seq: u32) {
     SHOWN.notify_all();
 }
 
-/// Draws `f` into the surface, letterboxed, if the direct path is on; `false` sends it the inline way. A picture that
-/// comes while the last one isn't shown yet after 100 ms is dropped (`true`), not written over the one being copied.
+/// Hands `f` to the converter if the direct path is on (it waits while one picture is already queued); `Err(f)` sends it
+/// the inline way. Returns the last conversion's time in µs.
 // shortcut: every playing player draws here; one full-screen video at a time is what pages do.
-pub(crate) fn draw(f: &Frame) -> bool {
+pub(crate) fn draw(f: Frame) -> Result<i64, Frame> {
+    if !active() {
+        return Err(f);
+    }
+    static CONV: OnceLock<SyncSender<Frame>> = OnceLock::new();
+    let tx = CONV.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Frame>(1);
+        std::thread::Builder::new()
+            .name("media-convert".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                crate::platform::pin(crate::platform::CONVERT_CPU);
+                for f in rx {
+                    convert(f);
+                }
+            })
+            .expect("media-convert thread");
+        tx
+    });
+    let _ = tx.send(f);
+    Ok(CONVERT_US.load(Ordering::Relaxed))
+}
+
+/// Writes `f` into the surface, letterboxed, once the last picture is shown; one that comes while the last one isn't
+/// shown after 100 ms is dropped, not written over the one being copied.
+fn convert(f: Frame) {
     let g = target();
     if g.is_none() {
-        return false;
+        return;
     }
     let (mut g, wait) = SHOWN
         .wait_timeout_while(g, Duration::from_millis(100), |t| {
             t.as_ref().is_some_and(|t| t.shown < t.seq)
         })
         .unwrap_or_else(|e| e.into_inner());
-    let Some(t) = g.as_mut() else { return false };
+    let Some(t) = g.as_mut() else { return };
     if wait.timed_out() {
-        return true;
+        return;
     }
+    let t0 = Instant::now();
     let s = &t.s;
     let (x, y, w, h) = yuv::fit((f.width, f.height), s.turn, s.stride as u32, s.rows as u32);
     // SAFETY: the chunk holds `rows * stride` pixels (neoapp's surface: width x screen height) and stays mapped while
@@ -103,10 +146,11 @@ pub(crate) fn draw(f: &Frame) -> bool {
         t.size = (f.width, f.height);
     }
     let start = y as usize * s.stride + x as usize;
-    yuv::draw(f, s.turn, &mut all[start..], s.stride, w, h);
+    yuv::draw(&f, s.turn, &mut all[start..], s.stride, w, h);
+    CONVERT_US.store(t0.elapsed().as_micros() as i64, Ordering::Relaxed);
     t.seq += 1;
     (t.frame)(t.seq);
-    true
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
 #[cfg(test)]
@@ -144,19 +188,25 @@ mod tests {
             Box::new(move |seq| t2.store(seq, Ordering::Relaxed)),
         )));
         assert!(active());
-        assert!(draw(&grey(8, 4)));
+        convert(grey(8, 4));
         assert_eq!(told.load(Ordering::Relaxed), 1);
         // 8x4 in 8x16: rows 6..10 hold the picture, the rest is black
         assert_eq!(px[0], 0);
         assert_ne!(px[7 * 8], 0);
         // not shown yet: the next picture is dropped after the wait
-        assert!(draw(&grey(8, 4)));
+        convert(grey(8, 4));
         assert_eq!(told.load(Ordering::Relaxed), 1);
         shown(1);
-        assert!(draw(&grey(8, 4)));
+        assert!(draw(grey(8, 4)).is_ok()); // through the converter thread
+        let t0 = Instant::now();
+        while told.load(Ordering::Relaxed) != 2 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(told.load(Ordering::Relaxed), 2);
         set(None);
         assert!(!active());
-        assert!(!draw(&grey(8, 4)));
+        assert!(left_over().is_some()); // the page shows it once the path ends
+        assert!(left_over().is_none());
+        assert!(draw(grey(8, 4)).is_err());
     }
 }

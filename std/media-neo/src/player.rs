@@ -691,6 +691,10 @@ fn video_thread(s: Arc<Shared>) {
             }
             (c.epoch, c.target_us, c.playing())
         };
+        // WB7c: the direct path ended (the controls came back, a pause): the page shows its last picture
+        if let Some(f) = crate::surface::left_over() {
+            inline(&s, &f);
+        }
         if g != epoch {
             (epoch, target) = (g, t);
             frames.clear();
@@ -751,8 +755,7 @@ fn video_thread(s: Arc<Shared>) {
             continue;
         }
         if preroll {
-            present(&s, f, &mut convert);
-            frames.pop_front();
+            present(&s, frames.pop_front().unwrap(), &mut convert);
             (preroll, shown) = (false, Some(Instant::now()));
             s.ready(Kind::Video, epoch);
         } else if !playing {
@@ -767,8 +770,7 @@ fn video_thread(s: Arc<Shared>) {
                     continue;
                 }
                 Verdict::Show => {
-                    present(&s, f, &mut convert);
-                    frames.pop_front();
+                    present(&s, frames.pop_front().unwrap(), &mut convert);
                     shown = Some(Instant::now());
                     late = false;
                     stats.shown(early);
@@ -857,17 +859,26 @@ impl SyncStats {
     }
 }
 
-/// The picture into NEOWEB's surface (WB7c's direct path, full screen), else to Servo's renderer (inline video).
-fn present(s: &Shared, f: &video::Frame, convert: &mut Recent) {
+/// The picture into NEOWEB's surface (WB7c's direct path, full screen: the converter's time counts), else to Servo's
+/// renderer (inline video).
+fn present(s: &Shared, f: video::Frame, convert: &mut Recent) {
     let t0 = Instant::now();
-    if !crate::surface::draw(f) {
-        let Some(r) = &s.renderer else { return };
-        if let Some(v) = crate::frame::bgra(f) {
-            r.lock().unwrap().render(v);
-            s.send(PlayerEvent::VideoFrameUpdated);
+    match crate::surface::draw(f) {
+        Ok(us) => convert.add(us),
+        Err(f) => {
+            inline(s, &f);
+            convert.add(t0.elapsed().as_micros() as i64);
         }
     }
-    convert.add(t0.elapsed().as_micros() as i64);
+}
+
+/// The picture to Servo's renderer (WebRender paints it in the page).
+fn inline(s: &Shared, f: &video::Frame) {
+    let Some(r) = &s.renderer else { return };
+    if let Some(v) = crate::frame::bgra(f) {
+        r.lock().unwrap().render(v);
+        s.send(PlayerEvent::VideoFrameUpdated);
+    }
 }
 
 /// The audio output and what has been written to it.
