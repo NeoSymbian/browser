@@ -1501,6 +1501,9 @@ fn bare(url: &str) -> &str {
         .trim_start_matches("http://")
 }
 
+/// The tab list kept across Quit (WB9c), in NEOWEB's private folder.
+const TABS_FILE: &str = "tabs.txt";
+
 fn run() -> Result<(), i32> {
     let app = App::connect()?;
     owner::register(&app);
@@ -1521,7 +1524,18 @@ fn run() -> Result<(), i32> {
         lib: library::Library::load(),
         ..Model::default()
     };
-    m.tabs.open(START);
+    // the tabs open at the last Quit (WB9c): the current one's page loads when the engine starts
+    m.tabs = Tabs::decode(&library::load(TABS_FILE));
+    match m.tabs.current().cloned() {
+        Some(t) => {
+            m.showing_web = t.url != START;
+            m.live.url = t.url;
+            m.live.title = t.title;
+        }
+        None => {
+            m.tabs.open(START);
+        }
+    }
     m.show(&ui);
     let actions = Rc::new(RefCell::new(VecDeque::new()));
     let queue = actions.clone();
@@ -1558,6 +1572,7 @@ fn run() -> Result<(), i32> {
                     let event = event?;
                     next.set(shell_event(&app));
                     if event == AppEvent::Quit {
+                        let _ = library::save(TABS_FILE, &m.tabs.encode());
                         return Ok(());
                     }
                     let page_typing =

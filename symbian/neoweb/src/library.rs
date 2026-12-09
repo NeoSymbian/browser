@@ -28,7 +28,7 @@ pub fn now() -> i64 {
     utc + i64::from(offset)
 }
 
-fn load(name: &str) -> String {
+pub(crate) fn load(name: &str) -> String {
     let read = || -> Result<String, i32> {
         let fs = Fs::connect()?;
         let f = File::open(
@@ -44,7 +44,7 @@ fn load(name: &str) -> String {
     read().unwrap_or_default()
 }
 
-fn save(name: &str, text: &str) -> Result<(), i32> {
+pub(crate) fn save(name: &str, text: &str) -> Result<(), i32> {
     // a temporary file replaces the old one only once written: a full disk keeps the old library (review #12)
     let write = || -> Result<(), i32> {
         let fs = Fs::connect()?;
