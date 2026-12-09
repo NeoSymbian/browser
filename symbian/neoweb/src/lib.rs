@@ -30,8 +30,8 @@ use neoweb_proto::{
     Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SelectItem, SelectOp, TouchKind,
 };
 use neoweb_ui::{
-    BrowserApp, BrowserState, KeyboardFocus, Kit, SelectRow, ShortcutTile, Spot, Suggest, TabCard,
-    Theme,
+    BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
+    Suggest, TabCard, Theme,
 };
 use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
 
@@ -84,6 +84,10 @@ struct Press {
 }
 
 const PRESS_MS: u64 = 500;
+/// The NOTE of a page made again after its eviction, and its "Why?" (ui.md, br2-evicted; QUERY ≤ 160 B).
+const EVICTED: &str = "Page reloaded to save memory";
+const WHY: &str = "Up to 6 pages stay loaded, so the phone keeps memory free. An older page is unloaded and loads \
+                   again when you open it: what you typed in it is lost.";
 
 /// The opened pages (UI2), the shown tab's page, the pages visited (title, address; oldest first), the chrome.
 #[derive(Default)]
@@ -100,6 +104,9 @@ struct Model {
     /// the suggestion and recently-visited rows on the UI, kept across `show`s (`keep`)
     suggest_rows: Rc<VecModel<Suggest>>,
     recent_rows: Rc<VecModel<SharedString>>,
+    shortcut_rows: Rc<VecModel<ShortcutTile>>,
+    /// the clipboard's text when the address bar opened: Paste and go, the first suggestion
+    clip: Option<String>,
     fingers: Fingers,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
@@ -226,7 +233,7 @@ impl Model {
         match reload {
             Some(url) if self.showing_web => {
                 if self.thumbs.iter().any(|(id, _)| *id == tab) {
-                    self.note = Some("Page reloaded to save memory");
+                    self.note = Some(EVICTED);
                 }
                 self.out.push(Command::Open { tab, url });
             }
@@ -273,6 +280,19 @@ impl Model {
             }
             "new-tab" => self.switch(ui, |t| t.open(START)),
             "tabs-options" | "options" => ui.invoke_show_sheet(6),
+            // read the clipboard for Paste and go, then the address bar opens (act)
+            "address" | "search" => {
+                self.clip = (app.clipboard_kind() == ipc::CLIP_TEXT)
+                    .then(|| app.clipboard())
+                    .flatten()
+                    .and_then(|t| {
+                        t.lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(String::from)
+                    });
+                return false;
+            }
             // br2-offline: Settings › Wi-Fi, a screen of the shell
             "check-wifi" => {
                 if let Err(e) = app.open("settings", 0, "wifi") {
@@ -323,6 +343,10 @@ impl Model {
                 }
                 2 if self.showing_web => self.share(app, &self.live.url.clone()),
                 3 if self.showing_web => self.copy_link(app, &self.live.url.clone()),
+                9 if self.showing_web => {
+                    let (title, url) = (self.live.title.clone(), self.live.url.clone());
+                    self.note = Some(self.lib.toggle_shortcut(&title, &url));
+                }
                 // the same setting as Settings' switch: saved, the Settings row follows
                 4 => {
                     let on = !self.lib.settings.desktop_site;
@@ -544,10 +568,13 @@ impl Model {
         let s = ui.global::<BrowserState>();
         match action {
             "shortcut" => {
-                if let Some(t) = start::SHORTCUTS.get(i as usize) {
-                    return self.go(ui, t.url.into());
+                if let Some(t) = self.lib.shortcuts.0.get(i as usize) {
+                    return self.go(ui, t.url.clone());
                 }
             }
+            "shortcut-remove" => self.lib.remove_shortcut(i as usize),
+            "edit-shortcuts" => s.set_shortcuts_editing(!s.get_shortcuts_editing()),
+            "back" if s.get_shortcuts_editing() => s.set_shortcuts_editing(false),
             "recent" => {
                 let urls = self.visited.iter().map(|(_, u)| u.as_str());
                 if let Some(r) = start::recent_urls(urls).get(i as usize) {
@@ -560,21 +587,25 @@ impl Model {
                 self.editing = true;
                 self.suggest(&s.get_edit_text());
             }
-            "edited" => self.suggest(&s.get_edit_text()),
+            "edited" => {
+                // typing: the suggestions are for the typed text now
+                self.clip = None;
+                self.suggest(&s.get_edit_text());
+            }
             "go" => {
                 let text = s.get_edit_text();
                 if !text.trim().is_empty() {
-                    let url = input::parse(&text);
-                    // a search goes to the engine Settings chose
-                    let url = if url == input::search(&text) {
-                        self.lib.search(&text)
-                    } else {
-                        url
-                    };
+                    let url = self.typed(&text);
                     return self.go(ui, url);
                 }
             }
+            // Paste and go comes first when the clipboard has text
+            "suggestion" if i == 0 && self.clip.is_some() => {
+                let url = self.typed(&self.clip.clone().unwrap_or_default());
+                return self.go(ui, url);
+            }
             "suggestion" => {
+                let i = i - i32::from(self.clip.is_some());
                 let url = match self.suggestions.get(i as usize) {
                     Some(Suggestion::History(_, u) | Suggestion::Bookmark(_, u)) => u.clone(),
                     Some(Suggestion::Search(t)) => self.lib.search(t),
@@ -817,8 +848,10 @@ impl Model {
                 ui.invoke_show_sheet(2);
             }
             Event::FilePick { id, accept, .. } => {
-                // shortcut: no recent files yet (Files keeps no list another app can read)
-                s.set_recent_files(model(Vec::new()));
+                // shortcut: every recent file, whatever the page accepts; filter by `accept` if it confuses
+                let rows: Vec<RecentFile> =
+                    self.lib.uploads.iter().map(|p| recent_file(p)).collect();
+                s.set_recent_files(model(rows));
                 self.control = Control::Upload { id, accept };
                 ui.invoke_show_sheet(3);
             }
@@ -913,11 +946,33 @@ impl Model {
         None
     }
 
-    /// Open Files to pick the file a page asked for (br2-upload's choice `i`: 0 Photos, 1 Files, 2 Memory card).
+    /// Open Files to pick the file a page asked for (br2-upload's choice `i`: 0 Photos, 1 Files, 2 Memory card), or
+    /// send recent file `i - 10`.
     fn pick(&mut self, app: &App, i: i32) -> Option<Command> {
         let Control::Upload { id, accept } = core::mem::take(&mut self.control) else {
             return None;
         };
+        if i >= 10 {
+            let path = self
+                .lib
+                .uploads
+                .get(i as usize - 10)
+                .cloned()
+                .unwrap_or_default();
+            self.picks += 1;
+            let paths = match copy_path_for_engine(&path, self.picks) {
+                Ok(p) => {
+                    self.lib.uploaded(&path);
+                    alloc::vec![p]
+                }
+                Err(e) => {
+                    dprintln!("neoweb: upload copy {}", e);
+                    let _ = app.note("Can't read that file", "");
+                    Vec::new()
+                }
+            };
+            return Some(Command::Files { id, paths });
+        }
         let mut filter = controls::picker_filter(&accept, i == 0);
         // the shell's OPEN takes 256 bytes of argument: a longer filter would cancel the picker (review #11)
         if filter.len() > ipc::ARG_MAX {
@@ -944,8 +999,17 @@ impl Model {
         let id = self.picking.take()?;
         self.picks += 1;
         let pick = self.picks;
-        let paths = match app.result_file().map(|f| copy_for_engine(&f, pick)) {
-            Some(Ok(path)) => alloc::vec![path],
+        let copied = app.result_file().map(|f| {
+            let file = f.file();
+            copy_for_engine(&file, pick).map(|path| (path, file.full_name()))
+        });
+        let paths = match copied {
+            Some(Ok((path, name))) => {
+                if let Ok(name) = name {
+                    self.lib.uploaded(&name);
+                }
+                alloc::vec![path]
+            }
             Some(Err(e)) => {
                 dprintln!("neoweb: upload copy {}", e);
                 let _ = app.note("Can't read that file", "");
@@ -954,6 +1018,16 @@ impl Model {
             None => Vec::new(),
         };
         Some(Command::Files { id, paths })
+    }
+
+    /// The address typed (or pasted): an address, else a search with the engine Settings chose.
+    fn typed(&self, text: &str) -> String {
+        let url = input::parse(text);
+        if url == input::search(text) {
+            self.lib.search(text)
+        } else {
+            url
+        }
     }
 
     fn suggest(&mut self, text: &str) {
@@ -1157,6 +1231,22 @@ impl Model {
         s.set_count(count_label(self.tabs.list.len()).as_str().into());
         s.set_finding(self.finding);
         s.set_bookmarked(self.showing_web && self.lib.bookmarks.is_bookmarked(&self.live.url));
+        s.set_is_shortcut(self.showing_web && self.lib.shortcuts.has(&self.live.url));
+        let tiles: Vec<ShortcutTile> = self
+            .lib
+            .shortcuts
+            .0
+            .iter()
+            .map(|t| ShortcutTile {
+                letters: t.letters.as_str().into(),
+                label: t.label.as_str().into(),
+                color: slint::Color::from_argb_encoded(0xff00_0000 | t.color),
+            })
+            .collect();
+        s.set_shortcuts(keep(&self.shortcut_rows, tiles));
+        if self.showing_web || self.editing {
+            s.set_shortcuts_editing(false);
+        }
         s.set_desktop_site(self.lib.settings.desktop_site);
         if self.selection.is_empty() {
             s.set_selection_shown(false);
@@ -1172,13 +1262,17 @@ impl Model {
             .map(SharedString::from)
             .collect();
         s.set_recents(keep(&self.recent_rows, recents));
-        let rows: Vec<Suggest> = self
-            .suggestions
-            .iter()
-            .map(|r| match r {
+        let paste = self.clip.iter().map(|t| Suggest {
+            kind: 3,
+            title: "".into(),
+            url: t.as_str().into(),
+        });
+        let rows: Vec<Suggest> = paste
+            .chain(self.suggestions.iter().map(|r| match r {
                 Suggestion::History(t, u) => Suggest {
                     kind: 0,
-                    title: t.as_str().into(),
+                    // a page with no title shows its address
+                    title: if t.is_empty() { bare(u) } else { t.as_str() }.into(),
                     url: bare(u).into(),
                 },
                 Suggestion::Bookmark(t, u) => Suggest {
@@ -1191,7 +1285,7 @@ impl Model {
                     title: t.as_str().into(),
                     url: "".into(),
                 },
-            })
+            }))
             .collect();
         s.set_suggestions(keep(&self.suggest_rows, rows));
         // br2-video (WB7c): full screen, and the controls once the page reports its media
@@ -1267,10 +1361,38 @@ fn select_rows(items: &[SelectItem]) -> ModelRc<SelectRow> {
     )
 }
 
+/// A recent upload (a full Symbian path) as br2-upload lists it: its name, its folder, a photo or not.
+fn recent_file(path: &str) -> RecentFile {
+    let (dir, name) = path.rsplit_once('\\').unwrap_or(("", path));
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    RecentFile {
+        name: name.into(),
+        detail: dir.into(),
+        image: matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+        ),
+    }
+}
+
+/// Copy a recent upload (its full path) for the engine, as `copy_for_engine`.
+fn copy_path_for_engine(path: &str, pick: u32) -> Result<String, i32> {
+    use e32::fs::{File, Fs, mode};
+    let fs = Fs::connect()?;
+    let f = File::open(
+        &fs,
+        path,
+        mode::READ | mode::SHARE_READERS_ONLY | mode::BIG_FILE,
+    )?;
+    copy_for_engine(&f, pick)
+}
+
 /// Copy a file Files handed over into the engine's upload folder; its path there, as the engine names it.
-fn copy_for_engine(f: &e32::fs::SharedFile, pick: u32) -> Result<String, i32> {
+fn copy_for_engine(src: &e32::fs::File, pick: u32) -> Result<String, i32> {
     use e32::fs::{Fs, mode};
-    let src = f.file();
     // a folder per pick keeps two files of one name apart (Servo reads the path again when the form is sent)
     let path = controls::upload_path(&src.full_name()?).replacen(
         controls::UPLOAD_DIR,
@@ -1388,15 +1510,6 @@ fn run() -> Result<(), i32> {
         dprintln!("neoweb: language not watched {}", e);
     }
     neoapp::font_scale!(ui, app);
-    let tiles: Vec<ShortcutTile> = start::SHORTCUTS
-        .iter()
-        .map(|t| ShortcutTile {
-            letters: t.letters.into(),
-            label: t.label.into(),
-            color: slint::Color::from_argb_encoded(0xff00_0000 | t.color),
-        })
-        .collect();
-    ui.global::<BrowserState>().set_shortcuts(model(tiles));
     ui.global::<BrowserState>()
         .set_login_can_save(neoweb_core::passwords::PASSWORDS_ENABLED);
     let mut m = Model {
@@ -1484,6 +1597,16 @@ fn run() -> Result<(), i32> {
                                 m.out.push(Command::ClearData);
                                 m.note = Some("Browsing data cleared");
                             }
+                        }
+                        // only the reloaded page's NOTE has an action (ui.md, br2-evicted)
+                        AppEvent::NoteAction => {
+                            dprintln!("neoweb: note action");
+                            let q = Query {
+                                text: WHY.into(),
+                                buttons: alloc::vec!["OK".into()],
+                                destructive: false,
+                            };
+                            let _ = app.query(&q);
                         }
                         AppEvent::Notified { id, action } => {
                             m.lib.notified(&app, &ui, id, action.into())
@@ -1680,7 +1803,8 @@ fn run() -> Result<(), i32> {
                 e32::process::exit(0);
             }
             if let Some(note) = m.note.take() {
-                let _ = app.note(note, "");
+                let r = app.note(note, if note == EVICTED { "Why?" } else { "" });
+                dprintln!("neoweb: note {} {:?}", note, r);
             }
             m.lib.save();
             m.show(&ui);

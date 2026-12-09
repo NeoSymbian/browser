@@ -22,7 +22,8 @@ export struct Spot {
     y: length,
 }
 
-// A row under the address bar while editing (neoweb-core input::Suggestion): kind 0 history, 1 bookmark, 2 search.
+// A row under the address bar while editing (neoweb-core input::Suggestion): kind 0 history, 1 bookmark, 2 search,
+// 3 paste and go (`url` the clipboard's text).
 export struct Suggest {
     kind: int,
     title: string,
@@ -37,7 +38,7 @@ export struct ShortcutTile {
 
 // What the app's Rust shows; taps come back as act(action, value):
 // "back" "forward" "search" "tabs" "options" (the footer), "address" "site-info" "bookmark" "reload" "stop" (the
-// header), "shortcut" i, "recent" i, "edit-shortcuts" (the start page), "edited" and "go" (typing, Enter in edit mode), "cancel-edit",
+// header), "shortcut" i, "recent" i, "edit-shortcuts" (Edit / Done), "shortcut-remove" i (the start page), "edited" and "go" (typing, Enter in edit mode), "cancel-edit",
 // "suggestion" i, "scroll" dp (the page's offset from its top), "tick" (every 100 ms while loading); the sheets (WB5a):
 // "prompt" 1 OK / 0 Cancel, "select" i (a row), "select-done", "select-cancel", "upload" i (0 Photos, 1 Files,
 // 2 Memory card, 10 + n a recent file), "upload-cancel", "login" 0 Never / 1 Not now / 2 Save; UI2 (WB5c): "tab" i (open it),
@@ -67,6 +68,10 @@ export global BrowserState {
     in property <bool> can-forward;
     in property <string> count: "1";
     in property <[ShortcutTile]> shortcuts;
+    // the start page's Edit: a tile's tap removes it ("shortcut-remove" i)
+    in property <bool> shortcuts-editing;
+    // the shown page is one of the shortcuts (the Options tile's state)
+    in property <bool> is-shortcut;
     in property <[string]> recents;
     // edit mode (br2-address): the field's text and the rows under it
     in property <bool> editing;
@@ -479,7 +484,7 @@ component StartPage inherits Flickable {
                 HorizontalLayout {
                     spacing: 6 * Theme.dp;
                     alignment: end;
-                    Glyph {
+                    if !BrowserState.shortcuts-editing: Glyph {
                         y: (parent.height - self.height) / 2;
                         source: @image-url("@neoui/icons/sys/edit.svg");
                         size: 16 * Theme.dp;
@@ -487,7 +492,7 @@ component StartPage inherits Flickable {
                     }
 
                     Text {
-                        text: "Edit";
+                        text: BrowserState.shortcuts-editing ? "Done" : "Edit";
                         font-size: Theme.font-label;
                         font-weight: 600;
                         color: Theme.accent;
@@ -497,16 +502,36 @@ component StartPage inherits Flickable {
             }
         }
 
-        for row in [0, 1]: HorizontalLayout {
+        // up to 8 (Edit removes, a page's Options adds); a row only when it has a tile
+        for row in BrowserState.shortcuts.length > 4 ? [0, 1] : BrowserState.shortcuts.length > 0 ? [0] : []: HorizontalLayout {
             spacing: 8 * Theme.dp;
             for i in [0, 1, 2, 3]: TouchArea {
-                property <ShortcutTile> s: BrowserState.shortcuts[row * 4 + i];
+                property <int> n: row * 4 + i;
+                property <ShortcutTile> s: BrowserState.shortcuts[n];
                 height: 86 * Theme.dp;
                 // equal columns whatever the label's length: all stretch from the same preferred width
                 min-width: 0;
                 preferred-width: 0;
                 horizontal-stretch: 1;
-                clicked => { BrowserState.act("shortcut", row * 4 + i); }
+                // a missing tile keeps its column
+                enabled: n < BrowserState.shortcuts.length;
+                opacity: self.enabled ? 1 : 0;
+                clicked => { BrowserState.act(BrowserState.shortcuts-editing ? "shortcut-remove" : "shortcut", n); }
+                if BrowserState.shortcuts-editing: Rectangle {
+                    x: parent.width / 2 + 15 * Theme.dp;
+                    y: 2 * Theme.dp;
+                    z: 1;
+                    width: 22 * Theme.dp;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: Theme.dialog-button;
+                    Glyph {
+                        source: @image-url("@neoui/icons/sys/close.svg");
+                        size: 14 * Theme.dp;
+                        colorize: Theme.text;
+                    }
+                }
+
                 VerticalLayout {
                     alignment: center;
                     spacing: 6 * Theme.dp;
@@ -587,7 +612,7 @@ component Suggestions inherits Flickable {
                 spacing: 16 * Theme.dp;
                 Glyph {
                     y: (parent.height - self.height) / 2;
-                    source: s.kind == 0 ? @image-url("@neoui/icons/sys/recents.svg") : s.kind == 1 ? @image-url("@neoui/icons/sys/star.svg") : @image-url("@neoui/icons/sys/search.svg");
+                    source: s.kind == 0 ? @image-url("@neoui/icons/sys/recents.svg") : s.kind == 1 ? @image-url("@neoui/icons/sys/star.svg") : s.kind == 3 ? @image-url("@neoui/icons/sys/copy.svg") : @image-url("@neoui/icons/sys/search.svg");
                     size: 22 * Theme.dp;
                     colorize: Theme.text-secondary;
                 }
@@ -597,7 +622,7 @@ component Suggestions inherits Flickable {
                     spacing: 3 * Theme.dp;
                     Text {
                         font-family: "DejaVu Sans";
-                        text: s.kind == 2 ? "Search for “" + s.title + "”" : s.title;
+                        text: s.kind == 2 ? "Search for “" + s.title + "”" : s.kind == 3 ? "Paste and go" : s.title;
                         font-size: Theme.font-body;
                         color: Theme.text;
                         overflow: elide;
@@ -957,6 +982,7 @@ export component BrowserApp inherits Window {
     options := OptionsSheet {
         desktop-site: BrowserState.desktop-site;
         has-page: BrowserState.page != 0;
+        is-shortcut: BrowserState.is-shortcut;
         chosen(i) => {
             BrowserState.act("option", i);
         }

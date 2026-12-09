@@ -608,10 +608,8 @@ component Tile inherits Rectangle {
 
 // 4 columns, 74 dp tiles, 10 dp between rows; `first` numbers the tiles for `chosen`.
 component Tiles inherits Rectangle {
-    in property <[{icon: image, label: string}]> tiles;
-    in property <int> first;
-    in property <bool> desktop-site;
-    // Find in page, Share and Copy link (1-3) need a page
+    // `id` is what `chosen` sends; `page`: the tile needs a page (dimmed on the start page); `on`: tinted
+    in property <[{icon: image, label: string, id: int, page: bool, on: bool}]> tiles;
     in property <bool> has-page: true;
     callback chosen(int);
     property <length> cell: (self.width - 24 * Theme.dp) / 4;
@@ -622,19 +620,20 @@ component Tiles inherits Rectangle {
         width: root.cell;
         icon: t.icon;
         label: t.label;
-        on: root.first + i == 4 && root.desktop-site;
-        enabled: root.has-page || root.first + i < 1 || root.first + i > 3;
+        on: t.on;
+        enabled: root.has-page || !t.page;
         clicked => {
-            root.chosen(root.first + i);
+            root.chosen(t.id);
         }
     }
 }
 
 // br2-menu: the Options panel. `chosen(i)`: 0 New tab, 1 Find in page, 2 Share, 3 Copy link, 4 Desktop site,
-// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings. A tile closes the panel.
+// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings, 9 Shortcut (add or remove the page). A tile closes the panel.
 export component OptionsSheet inherits Sheet {
     in property <bool> desktop-site;
     in property <bool> has-page: true;
+    in property <bool> is-shortcut;
     callback chosen(int);
     // the kit's handle takes 6 dp more than the board's; this first label gives them back
     Section {
@@ -643,15 +642,14 @@ export component OptionsSheet inherits Sheet {
     }
 
     Tiles {
-        first: 0;
-        desktop-site: root.desktop-site;
         has-page: root.has-page;
         tiles: [
-            { icon: @image-url("@neoui/icons/sys/add.svg"), label: "New tab" },
-            { icon: @image-url("@neoui/icons/sys/search.svg"), label: "Find in page" },
-            { icon: @image-url("@neoui/icons/sys/share.svg"), label: "Share" },
-            { icon: @image-url("icons/link.svg"), label: "Copy link" },
-            { icon: @image-url("icons/desktop.svg"), label: "Desktop site" },
+            { icon: @image-url("@neoui/icons/sys/add.svg"), label: "New tab", id: 0 },
+            { icon: @image-url("@neoui/icons/sys/search.svg"), label: "Find in page", id: 1, page: true },
+            { icon: @image-url("@neoui/icons/sys/share.svg"), label: "Share", id: 2, page: true },
+            { icon: @image-url("icons/link.svg"), label: "Copy link", id: 3, page: true },
+            { icon: @image-url("icons/desktop.svg"), label: "Desktop site", id: 4, on: root.desktop-site },
+            { icon: @image-url("@neoui/icons/sys/apps.svg"), label: "Shortcut", id: 9, page: true, on: root.is-shortcut },
         ];
         chosen(i) => {
             root.open = false;
@@ -664,12 +662,11 @@ export component OptionsSheet inherits Sheet {
     }
 
     Tiles {
-        first: 5;
         tiles: [
-            { icon: @image-url("@neoui/icons/sys/star.svg"), label: "Bookmarks" },
-            { icon: @image-url("@neoui/icons/sys/recents.svg"), label: "History" },
-            { icon: @image-url("icons/download.svg"), label: "Downloads" },
-            { icon: @image-url("@neoui/icons/sys/options.svg"), label: "Settings" },
+            { icon: @image-url("@neoui/icons/sys/star.svg"), label: "Bookmarks", id: 5 },
+            { icon: @image-url("@neoui/icons/sys/recents.svg"), label: "History", id: 6 },
+            { icon: @image-url("icons/download.svg"), label: "Downloads", id: 7 },
+            { icon: @image-url("@neoui/icons/sys/options.svg"), label: "Settings", id: 8 },
         ];
         chosen(i) => {
             root.open = false;

@@ -4,6 +4,9 @@
 mod common;
 use common::{BUTTONS, GESTURES, Shot, at, save, strings};
 use neoweb_core::{FakePage, Header, Security, count_label};
+use neoweb_ui::ShortcutTile;
+use slint::{ModelRc, VecModel};
+use std::rc::Rc;
 
 fn show_page(s: &Shot, url: &str, count: usize, back: bool, forward: bool) {
     let st = s.state();
@@ -56,6 +59,32 @@ fn ui0_boards() {
         s.take_acts(),
         [("shortcut".to_string(), 0), ("address".to_string(), 0)]
     );
+
+    // Edit (the start page's shortcuts): six left, each with ✕; a tap removes, Edit reads Done
+    let six: Vec<ShortcutTile> = neoweb_core::start::SHORTCUTS[..6]
+        .iter()
+        .map(|t| ShortcutTile {
+            letters: t.letters.into(),
+            label: t.label.into(),
+            color: slint::Color::from_argb_encoded(0xff00_0000 | t.color),
+        })
+        .collect();
+    st.set_shortcuts(ModelRc::from(Rc::new(VecModel::from(six))));
+    st.set_shortcuts_editing(true);
+    s.shoot_at("br2-start-edit", GESTURES);
+    s.take_acts();
+    s.tap(138.0, 195.0); // the second row's second tile
+    s.tap(330.0, 70.0); // Done
+    assert_eq!(
+        s.take_acts(),
+        [
+            ("shortcut-remove".to_string(), 5),
+            ("edit-shortcuts".to_string(), 0)
+        ]
+    );
+    st.set_shortcuts_editing(false);
+    s.tap(300.0, 195.0); // no tile there: nothing
+    assert_eq!(s.take_acts(), []);
 
     // br2-page: Wikipedia, secure, three pages open, ← on
     show_page(&s, "https://en.wikipedia.org/wiki/Symbian", 3, true, false);

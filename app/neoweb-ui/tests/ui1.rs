@@ -66,6 +66,18 @@ fn ui1_boards() {
         kept.set_row_data(1, rows[1].clone());
     });
     assert_eq!(s.take_acts(), [("suggestion".to_string(), 1)]);
+    // the clipboard holds text: Paste and go first (NEOWEB counts the rows after it one on)
+    let mut pasted = vec![Suggest {
+        kind: 3,
+        title: "".into(),
+        url: "https://slint.dev/docs".into(),
+    }];
+    pasted.extend(rows.iter().cloned());
+    st.set_suggestions(ModelRc::from(Rc::new(VecModel::from(pasted))));
+    s.shoot_at("br2-address-paste", GESTURES);
+    s.take_acts();
+    s.tap(180.0, 48.0 + 36.0);
+    assert_eq!(s.take_acts(), [("suggestion".to_string(), 0)]);
     st.set_editing(false);
 
     // br2-loading: ✕ in place of ⟳, the progress line

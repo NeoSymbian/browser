@@ -12,6 +12,7 @@ use neoweb_core::library::{
     self, Bookmarks, DownloadState as Done, Downloads, FileKind, History, HistoryRow as HRow,
     Settings,
 };
+use neoweb_core::start::Shortcuts;
 use neoweb_proto::{Command, DownloadOp, DownloadState, Event};
 use neoweb_ui::{BookmarkRow, BrowserApp, BrowserState, DownloadRow, HistoryRow};
 use slint::{ComponentHandle, VecModel};
@@ -90,6 +91,10 @@ pub struct Library {
     pub history: History,
     pub downloads: Downloads,
     pub settings: Settings,
+    /// the start page's shortcuts (Edit, a page's Options)
+    pub shortcuts: Shortcuts,
+    /// the files last uploaded, newest first (br2-upload's Recent files): full Symbian paths
+    pub uploads: Vec<String>,
     /// engine download id -> the model's id
     ids: Vec<(u32, u32)>,
     /// the bookmark folder shown (None = the top level), the row long-pressed
@@ -97,7 +102,8 @@ pub struct Library {
     long: Option<usize>,
     /// last progress per download: (model id, bytes, ms) for the rate
     rates: Vec<(u32, u64, u64, u64)>,
-    dirty: [bool; 4],
+    /// bookmarks, history, downloads, settings, shortcuts, uploads
+    dirty: [bool; 6],
     /// the views' rows on the UI, kept across `show`s (`crate::keep`: a tap survives a download's progress)
     rows: Rows,
 }
@@ -118,13 +124,15 @@ impl Library {
             history: History::decode(&load("history.txt")),
             downloads: Downloads::decode(&load("downloads.txt")),
             settings: Settings::decode(&load("settings.txt")),
+            shortcuts: Shortcuts::decode(&load("shortcuts.txt")),
+            uploads: load("uploads.txt").lines().map(String::from).collect(),
             ..Library::default()
         }
     }
 
     /// Write what changed.
     pub fn save(&mut self) {
-        let [b, h, d, s] = core::mem::take(&mut self.dirty);
+        let [b, h, d, s, k, u] = core::mem::take(&mut self.dirty);
         if b {
             let _ = save("bookmarks.txt", &self.bookmarks.encode());
         }
@@ -137,6 +145,38 @@ impl Library {
         if s {
             let _ = save("settings.txt", &self.settings.encode());
         }
+        if k {
+            let _ = save("shortcuts.txt", &self.shortcuts.encode());
+        }
+        if u {
+            let _ = save("uploads.txt", &self.uploads.join("\n"));
+        }
+    }
+
+    /// The Options tile: add the page to the shortcuts, or take it off; the NOTE to show.
+    pub fn toggle_shortcut(&mut self, title: &str, url: &str) -> &'static str {
+        self.dirty[4] = true;
+        if self.shortcuts.has(url) {
+            self.shortcuts.remove_url(url);
+            "Shortcut removed"
+        } else if self.shortcuts.add(title, url) {
+            "Added to shortcuts"
+        } else {
+            "8 shortcuts: remove one first"
+        }
+    }
+
+    pub fn remove_shortcut(&mut self, i: usize) {
+        self.shortcuts.remove(i);
+        self.dirty[4] = true;
+    }
+
+    /// A file just uploaded: first in Recent files (8 kept).
+    pub fn uploaded(&mut self, path: &str) {
+        self.uploads.retain(|p| p != path);
+        self.uploads.insert(0, path.into());
+        self.uploads.truncate(8);
+        self.dirty[5] = true;
     }
 
     pub fn visited(&mut self, title: &str, url: &str) {
