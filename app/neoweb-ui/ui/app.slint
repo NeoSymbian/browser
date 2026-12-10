@@ -826,7 +826,8 @@ export component BrowserApp inherits Window {
         triggered => { root.hint = false; }
     }
 
-    if root.hint: Rectangle {
+    // not over a live page (4): the engine composites straight into those rows (WB9b)
+    if root.hint && BrowserState.page != 4: Rectangle {
         y: root.height - 10 * Theme.dp - self.height;
         width: label.preferred-width + 24 * Theme.dp;
         height: 28 * Theme.dp;
