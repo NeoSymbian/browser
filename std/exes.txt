@@ -10,4 +10,4 @@ NEOGET.EXE     0xE0007009  libneoget.a        stack=0x100000 heap=0x1000000 libs
 # The engine (docs apps/browser/wb4-servo.md) on C:, where an EXE gets only the capabilities named: sockets
 # (NetworkServices) and the media boost, HAL ENeoHalCpuBoost 0x4e29 (PowerMgmt, WB7). Its private folder, C:/Data,
 # the CPU pinning (kernel HAL 19) and its own thread flags need none.
-NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x20000000 libs=libc,libpthread,libm caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt
+NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x24000000 libs=libc,libpthread,libm caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt
