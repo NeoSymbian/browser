@@ -56,11 +56,20 @@ static SHOWN: Condvar = Condvar::new();
 /// The last conversion's time, for the video thread's verdicts.
 static CONVERT_US: AtomicI64 = AtomicI64::new(0);
 /// For the 10 s numbers: the longest conversion and wait for `VideoShown`, and the pictures lost to that wait's limit.
-static WORST_CONVERT_US: AtomicI64 = AtomicI64::new(0);
-static WORST_WAIT_US: AtomicI64 = AtomicI64::new(0);
+static WORST: [AtomicI64; 5] = [const { AtomicI64::new(0) }; 5];
+/// [`WORST`]'s entries (µs): the whole conversion, the wait for `VideoShown`, the converter's own rows, the helper's
+/// rows, and how long after the hand-over the helper started on them.
+pub(crate) const CONVERT: usize = 0;
+pub(crate) const WAIT: usize = 1;
+pub(crate) const OWN: usize = 2;
+pub(crate) const HELPER: usize = 3;
+pub(crate) const LAG: usize = 4;
 static LOST: AtomicU32 = AtomicU32::new(0);
 /// The helper's share of a picture's rows, percent: at 30 the A55 finished 3-4 ms after the A75 (Files, Pixel).
 const HELPER_SHARE: u32 = 25;
+/// `CPU SHARE` (e.g. `2 30`) in this file replaces the helper's CPU and share for the phone's measurements; a share of
+/// 0: no helper.
+const HELPER_FILE: &str = "C:/neowebe.helper";
 /// The last picture drawn here: once the path ends (the controls came back, a pause), the page shows it inline.
 static LAST: Mutex<Option<Frame>> = Mutex::new(None);
 
@@ -99,14 +108,17 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Since the last call: the longest conversion and wait for `VideoShown` (µs), and the pictures dropped because
-/// NEOWEB didn't answer within 100 ms.
-pub(crate) fn worst() -> (i64, i64, u32) {
+/// Since the last call: the longest times ([`CONVERT`]...), and the pictures dropped because NEOWEB didn't answer
+/// within 100 ms.
+pub(crate) fn worst() -> ([i64; 5], u32) {
     (
-        WORST_CONVERT_US.swap(0, Ordering::Relaxed),
-        WORST_WAIT_US.swap(0, Ordering::Relaxed),
+        std::array::from_fn(|i| WORST[i].swap(0, Ordering::Relaxed)),
         LOST.swap(0, Ordering::Relaxed),
     )
+}
+
+fn worst_at(i: usize, since: Instant) {
+    WORST[i].fetch_max(since.elapsed().as_micros() as i64, Ordering::Relaxed);
 }
 
 /// NEOWEB showed picture `seq` (`Command::VideoShown`): the surface may be written again.
@@ -132,7 +144,12 @@ pub(crate) fn draw(f: Frame) -> Result<i64, Frame> {
             .stack_size(64 * 1024)
             .spawn(move || {
                 crate::platform::pin(crate::platform::CONVERT_CPU);
-                let helper = Helper::start();
+                let (cpu, share) = helper_config();
+                let helper = if share > 0 {
+                    Helper::start(cpu, share)
+                } else {
+                    None
+                };
                 for f in rx {
                     convert(f, helper.as_ref());
                 }
@@ -162,8 +179,8 @@ fn convert(f: Frame, helper: Option<&Helper>) {
         LOST.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    worst_at(WAIT, w0);
     let t0 = Instant::now();
-    WORST_WAIT_US.fetch_max((t0 - w0).as_micros() as i64, Ordering::Relaxed);
     let s = &t.s;
     let (x, y, w, h) = yuv::fit((f.width, f.height), s.turn, s.stride as u32, s.rows as u32);
     // SAFETY: the chunk holds `rows * stride` pixels (neoapp's surface: width x screen height) and stays mapped while
@@ -175,9 +192,8 @@ fn convert(f: Frame, helper: Option<&Helper>) {
     }
     let start = y as usize * s.stride + x as usize;
     draw_split(&f, s.turn, &mut all[start..], s.stride, w, h, helper);
-    let us = t0.elapsed().as_micros() as i64;
-    CONVERT_US.store(us, Ordering::Relaxed);
-    WORST_CONVERT_US.fetch_max(us, Ordering::Relaxed);
+    CONVERT_US.store(t0.elapsed().as_micros() as i64, Ordering::Relaxed);
+    worst_at(CONVERT, t0);
     t.seq += 1;
     (t.frame)(t.seq);
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
@@ -193,6 +209,7 @@ struct Part {
     h: u32,
     turn: Turn,
     rows: std::ops::Range<u32>,
+    sent: Instant,
 }
 
 // SAFETY: `draw_split` hands a Part over and waits for the helper's answer before the frame or the rows can go away
@@ -203,22 +220,44 @@ unsafe impl Send for Part {}
 struct Helper {
     tx: Sender<Part>,
     done: Receiver<()>,
+    /// Its share of the rows, percent.
+    share: u32,
+}
+
+/// The helper's CPU and share: [`HELPER_FILE`]'s, else the defaults.
+fn helper_config() -> (usize, u32) {
+    let file = if cfg!(target_os = "symbian") {
+        std::fs::read_to_string(HELPER_FILE).ok()
+    } else {
+        None
+    };
+    let mut n = file
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .map(str::parse::<u32>);
+    match (n.next(), n.next()) {
+        (Some(Ok(cpu)), Some(Ok(share))) if cpu < 8 && share < 100 => (cpu as usize, share),
+        _ => (crate::platform::HELPER_CPU, HELPER_SHARE),
+    }
 }
 
 impl Helper {
     /// `None` if its thread can't start: the converter then draws whole pictures.
-    fn start() -> Option<Helper> {
+    fn start(cpu: usize, share: u32) -> Option<Helper> {
         let (tx, rx) = channel::<Part>();
         let (done_tx, done) = channel();
         let r = std::thread::Builder::new()
             .name("media-convert2".into())
             .stack_size(64 * 1024)
             .spawn(move || {
-                crate::platform::pin(crate::platform::HELPER_CPU);
+                crate::platform::pin(cpu);
                 for p in rx {
+                    worst_at(LAG, p.sent);
+                    let t0 = Instant::now();
                     // SAFETY: see `Part`; these rows are this thread's alone until it answers.
                     let (f, px) = unsafe { (&*p.f, std::slice::from_raw_parts_mut(p.px, p.len)) };
                     yuv::draw_rows(f, p.turn, px, p.stride, p.w, p.h, p.rows);
+                    worst_at(HELPER, t0);
                     if done_tx.send(()).is_err() {
                         return;
                     }
@@ -226,11 +265,8 @@ impl Helper {
             });
         match r {
             Ok(_) => {
-                log::info!(
-                    "media: converter helper on CPU {}, {HELPER_SHARE}% of the rows",
-                    crate::platform::HELPER_CPU
-                );
-                Some(Helper { tx, done })
+                log::warn!("media: converter helper on CPU {cpu}, {share}% of the rows");
+                Some(Helper { tx, done, share })
             }
             Err(e) => {
                 log::warn!("media: no converter helper ({e}), the converter draws alone");
@@ -240,7 +276,7 @@ impl Helper {
     }
 }
 
-/// `yuv::draw`, the bottom `HELPER_SHARE` % of the rows drawn by `helper` at the same time: the same pixels.
+/// `yuv::draw`, the bottom rows (the helper's share) drawn by `helper` at the same time: the same pixels.
 fn draw_split(
     f: &Frame,
     turn: Turn,
@@ -250,8 +286,8 @@ fn draw_split(
     h: u32,
     helper: Option<&Helper>,
 ) {
-    let k = h * (100 - HELPER_SHARE) / 100;
     if let Some(hp) = helper
+        && let k = h * (100 - hp.share) / 100
         && k > 0
         && k < h
     {
@@ -265,9 +301,12 @@ fn draw_split(
             h,
             turn,
             rows: k..h,
+            sent: Instant::now(),
         };
         if hp.tx.send(part).is_ok() {
+            let t0 = Instant::now();
             yuv::draw_rows(f, turn, mine, stride, w, h, 0..k);
+            worst_at(OWN, t0);
             // no time limit: the helper reads `f` and writes `theirs` until it answers (a panic ends it, which drops
             // its sender and fails the receive)
             if hp.done.recv().is_err() {
@@ -353,7 +392,7 @@ mod tests {
 
     #[test]
     fn split_draws_the_same_pixels_as_one_draw() {
-        let helper = Helper::start().expect("helper thread");
+        let helper = Helper::start(3, HELPER_SHARE).expect("helper thread");
         let f = ramp(64, 36);
         for turn in [Turn::None, Turn::Quarter] {
             for (sw, sh) in [(120, 80), (80, 120), (97, 53)] {
@@ -379,7 +418,11 @@ mod tests {
         let (tx, rx) = channel::<Part>();
         let (dtx, done) = channel();
         drop((rx, dtx));
-        let dead = Helper { tx, done };
+        let dead = Helper {
+            tx,
+            done,
+            share: 25,
+        };
         let mut one = vec![0u32; 64 * 36];
         let mut two = vec![0u32; 64 * 36];
         yuv::draw(&f, Turn::None, &mut one, 64, 64, 36);

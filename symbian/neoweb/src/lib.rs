@@ -1891,6 +1891,15 @@ fn run() -> Result<(), i32> {
                 let target = if want { target } else { None };
                 if (!want || target.is_some()) && connection.surface(target).is_ok() {
                     m.surface = want;
+                    if !want {
+                        // WB9d: Slint's partial repaint takes the surface for its own last frame, but the video wrote
+                        // all of it, and a tap's controls are drawn inside `next_event` while a picture is still being
+                        // written: repaint everything now that the engine has stopped (a landscape change is neoapp's
+                        // only way to a full repaint; shortcut: add `App::repaint_all` to neoapp at the next pin bump)
+                        let full = m.showing_web && m.live.fullscreen;
+                        app.set_landscape(!full);
+                        app.set_landscape(full);
+                    }
                 }
             }
             let t = e32::time::fast_counter();
