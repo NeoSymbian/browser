@@ -26,7 +26,9 @@ use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
 use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
-use neoweb_core::{Header, LiveTab, START, Security, count_label, media, safety, start};
+use neoweb_core::{
+    Header, LiveTab, START, Security, count_label, media, safety, site, site_letter, start,
+};
 use neoweb_proto::{
     Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME, SelectItem,
     SelectOp, TouchKind,
@@ -204,10 +206,7 @@ impl Model {
     /// Change the tabs with `f`: keep the shown page's thumbnail, free evicted or closed pages, show the new
     /// current tab (its page made again with its address when it has none).
     fn switch(&mut self, ui: &BrowserApp, f: impl FnOnce(&mut Tabs) -> Option<Change>) {
-        if let (Some(cur), Some(img)) = (self.tabs.current, self.frame.take()) {
-            self.thumbs.retain(|(t, _)| *t != cur);
-            self.thumbs.push((cur, thumb(&img)));
-        }
+        self.keep_thumb();
         let old = self.tabs.current;
         match f(&mut self.tabs) {
             Some(c) => {
@@ -227,6 +226,18 @@ impl Model {
         }
     }
 
+    /// The shown tab's last frame becomes its thumbnail. None while the engine draws the page into the surface: the
+    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10).
+    fn keep_thumb(&mut self) {
+        let Some(cur) = self.tabs.current else { return };
+        self.thumbs.retain(|(t, _)| *t != cur);
+        if let Some(img) = self.frame.take()
+            && self.page_rows.is_none()
+        {
+            self.thumbs.push((cur, thumb(&img)));
+        }
+    }
+
     fn apply_change(&mut self, ui: &BrowserApp, c: Change) {
         for tab in c.free {
             self.out.push(Command::Close { tab });
@@ -242,11 +253,7 @@ impl Model {
             return;
         };
         let t = self.tabs.get(tab).cloned().unwrap_or_default();
-        self.live = LiveTab {
-            url: t.url.clone(),
-            title: t.title.clone(),
-            ..LiveTab::default()
-        };
+        self.live = LiveTab::of(&t.url, &t.title);
         self.showing_web = !t.url.is_empty() && t.url != START;
         self.chrome.show(0.0);
         self.selection.clear();
@@ -528,24 +535,20 @@ impl Model {
                 } else {
                     domain.as_str()
                 };
-                let thumb = match (current, &self.frame) {
-                    (true, Some(f)) => thumb(f),
-                    _ => self
-                        .thumbs
+                // the current tab's own frame only: a thumbnail kept from before is of a page it has left
+                let thumb = if current {
+                    self.frame.as_ref().map(thumb).unwrap_or_default()
+                } else {
+                    self.thumbs
                         .iter()
                         .find(|(id, _)| *id == t.id)
                         .map(|(_, i)| i.clone())
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
                 };
                 TabCard {
                     title: title.into(),
-                    letter: SharedString::from(String::from(
-                        domain
-                            .chars()
-                            .next()
-                            .map_or('+', |c| c.to_ascii_uppercase()),
-                    )),
-                    color: slint::Color::from_argb_encoded(badge(&domain)),
+                    letter: site_letter(&t.url).unwrap_or("+".into()).as_str().into(),
+                    color: slint::Color::from_argb_encoded(badge(&site(&t.url))),
                     thumb,
                     current,
                 }
@@ -933,10 +936,7 @@ impl Model {
                 }
             }
             Event::Created { tab, opener } => {
-                if let (Some(cur), Some(img)) = (self.tabs.current, self.frame.take()) {
-                    self.thumbs.retain(|(t, _)| *t != cur);
-                    self.thumbs.push((cur, thumb(&img)));
-                }
+                self.keep_thumb();
                 let c = self.tabs.created(tab, opener);
                 for tab in c.free {
                     self.out.push(Command::Close { tab });
@@ -2031,6 +2031,10 @@ fn run() -> Result<(), i32> {
                 {
                     m.frame = Some(img.clone());
                     ui.global::<BrowserState>().set_frame(img);
+                    // Opened pages was filled before the rows came back, with the frame from before them
+                    if ui.global::<BrowserState>().get_tabs_open() {
+                        m.show_tabs(&ui);
+                    }
                 }
             }
             let now = e32::time::millis();
