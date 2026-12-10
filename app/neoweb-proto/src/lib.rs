@@ -53,6 +53,9 @@
 //!   [`Command::HistoryList`] asks for the shown tab's session history ([`Event::HistoryList`], the list a long-press
 //!   of ← or → shows); [`Command::Go`] goes that many steps back or forward.
 //!
+//! - **The JIT switch (1.9, WB9b):** [`Command::Prefs`] also carries Settings' JavaScript JIT switch; the engine keeps
+//!   it as a file in its private folder and applies it from its next start (Servo takes JIT prefs only when built).
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -65,7 +68,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 8, 0);
+pub const VERSION: (u8, u8, u16) = (1, 9, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -223,10 +226,12 @@ pub enum Command {
     SiteInfo,
     /// Clear the shown page's site: its cookies and stored data (1.5).
     ClearSite,
-    /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party.
+    /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party; `jit` the
+    /// JavaScript JIT switch (1.9: from the engine's next start).
     Prefs {
         js: bool,
         cookies: u8,
+        jit: bool,
     },
     /// The shown page's media (1.6): `value` is the seek position in ms or the volume 0–100.
     MediaOp {
@@ -674,7 +679,9 @@ impl Command {
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
             Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
-            Command::Prefs { js, cookies } => w.u8(31).u8(*js as u8).u8(*cookies),
+            Command::Prefs { js, cookies, jit } => {
+                w.u8(31).u8(*js as u8).u8(*cookies).u8(*jit as u8)
+            }
             Command::VideoShown { seq } => w.u8(32).u32(*seq),
             Command::HistoryList => w.u8(33),
             Command::Go(n) => w.u8(34).i32(*n),
@@ -785,6 +792,7 @@ impl Command {
             31 => Command::Prefs {
                 js: r.bool()?,
                 cookies: r.u8()?,
+                jit: r.bool()?,
             },
             32 => Command::VideoShown { seq: r.u32()? },
             33 => Command::HistoryList,
@@ -1314,6 +1322,12 @@ mod tests {
             Command::Prefs {
                 js: false,
                 cookies: 1,
+                jit: false,
+            },
+            Command::Prefs {
+                js: true,
+                cookies: 0,
+                jit: true,
             },
             Command::MediaOp {
                 op: MediaOp::Seek,

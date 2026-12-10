@@ -45,5 +45,5 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 getrandom03 = { package = "getrandom", version = "0.3" }
 
 [features]
-# WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); used only when JIT_FLAG exists
+# WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); on unless JIT_OFF exists (WB9b)
 jit = ["servo/js_jit"]

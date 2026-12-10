@@ -131,6 +131,7 @@ export global BrowserState {
     in property <int> settings-cookies: 1;
     in-out property <bool> settings-desktop;
     in-out property <bool> settings-js: true;
+    in-out property <bool> settings-jit: true;
     in-out property <bool> settings-bg-media;
     in-out property <bool> settings-unsafe;
     // br2-cert-error / br2-offline (UI5): the error page's host and texts (neoweb-core safety)
@@ -920,6 +921,7 @@ export component BrowserApp inherits Window {
         cookies: BrowserState.settings-cookies;
         desktop <=> BrowserState.settings-desktop;
         javascript <=> BrowserState.settings-js;
+        jit <=> BrowserState.settings-jit;
         background-media <=> BrowserState.settings-bg-media;
         unsafe-certs <=> BrowserState.settings-unsafe;
         act(a, v) => {

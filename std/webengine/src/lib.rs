@@ -34,7 +34,7 @@ use servo::{
 
 e32::main!(main);
 
-/// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on with JIT_FLAG (WB8d).
+/// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on unless JIT_OFF is there (WB9b).
 const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("js_disable_jit", true),
     ("js_baseline_interpreter_enabled", false),
@@ -67,10 +67,10 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("layout_css_masking_enabled", true),
 ];
 
-/// WB8d: with the feature `jit`, this file in the engine's private folder turns the Baseline Interpreter, the Baseline
-/// JIT and native regexps on (Ion, wasm and asm.js stay off). Off by default: no file, the interpreter as before.
-#[cfg(feature = "jit")]
-const JIT_FLAG: &str = "C:/Private/e0007008/jit.on";
+/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on (Ion, wasm and
+/// asm.js stay off) unless this file is in the engine's private folder. The engine writes or deletes it when Settings'
+/// JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its next start.
+pub(crate) const JIT_OFF: &str = "C:/Private/e0007008/jit.off";
 #[cfg(feature = "jit")]
 const BASELINE_PREFS: &[(&str, bool)] = &[
     ("js_disable_jit", false),
@@ -246,7 +246,9 @@ pub(crate) fn start_servo(
         prefs.set_value(name, PrefValue::Bool(*value));
     }
     #[cfg(feature = "jit")]
-    if std::path::Path::new(JIT_FLAG).exists() {
+    if std::path::Path::new(JIT_OFF).exists() {
+        println!("neowebe: jit off (setting)");
+    } else {
         for (name, value) in BASELINE_PREFS {
             prefs.set_value(name, PrefValue::Bool(*value));
         }

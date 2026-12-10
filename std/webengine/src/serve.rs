@@ -1099,13 +1099,23 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 Command::DownloadOp { id, op } => {
                     delegate.downloads.borrow_mut().op(id, op, delegate.poster(NO_TAB))
                 }
-                // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6
-                Command::Prefs { js, cookies } => {
+                // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6; the JIT switch from
+                // the engine's next start, 1.9 (its prefs are set in Servo's builder)
+                Command::Prefs { js, cookies, jit } => {
                     servo.set_preference("dom_scripting_enabled", PrefValue::Bool(js));
                     servo.set_preference(
                         "network_cookies_block_third_party",
                         PrefValue::Bool(cookies != 0),
                     );
+                    let off = std::path::Path::new(crate::JIT_OFF);
+                    let kept = match (jit, off.exists()) {
+                        (false, false) => std::fs::write(off, b""),
+                        (true, true) => std::fs::remove_file(off),
+                        _ => Ok(()),
+                    };
+                    if let Err(e) = kept {
+                        println!("neowebe: jit switch: {e}");
+                    }
                 }
                 Command::DesktopSite(on) => {
                     let agent = if on { DESKTOP_AGENT.into() } else { mobile_agent.clone() };
