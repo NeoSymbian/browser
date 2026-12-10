@@ -8,6 +8,9 @@
 //!   completed by whichever thread has the next event: message handles are valid in every thread of the process.
 //! - **Frames:** one global chunk, two RGBA8 buffers sized for [`MAX_W`] × [`MAX_H`]. A buffer is written only while
 //!   NEOWEB doesn't hold it (between [`Event::Frame`] and [`Command::FrameShown`]), so painting never outruns showing.
+//! - **Frames in the surface (WB9b):** while NEOWEB hands over its surface for the page (`SURFACE` with a negative
+//!   turn), WebRender composites straight into those rows and [`Event::Frame`] names [`SURFACE_FRAME`] for buffer;
+//!   the rows are written again only after its [`Command::FrameShown`], and never once `SURFACE` took them back.
 //! - **Lifetime:** the server is transient: when the last session closes, the engine exits; NEOWEB starts it again.
 //! - **Controls (WB5a):** keys become Servo keyboard presses; a focused field's input method, script dialogs, page
 //!   unloads, `<select>` and file pickers go to NEOWEB as events with an id and wait in [`Controls`] for the answer.
@@ -48,6 +51,21 @@ const KERR_CANCEL: i32 = -3;
 const KERR_NOT_SUPPORTED: i32 = -5;
 const KERR_ARGUMENT: i32 = -6;
 const KERR_IN_USE: i32 = -14;
+/// [`Event::Frame`]'s buffer for a page frame composited into NEOWEB's surface (WB9b).
+pub const SURFACE_FRAME: u8 = 2;
+
+/// NEOWEB's surface rows the page goes into (WB9b): `SURFACE` with turn −1 − `top`. The main thread holds the lock while
+/// it paints, so taking the rows back waits for a frame in progress.
+#[derive(Clone, Copy, PartialEq)]
+struct PageSurface {
+    /// the chunk's first pixel (kept mapped: [`Engine::kept`]), `stride` pixels a row
+    base: usize,
+    stride: usize,
+    top: usize,
+    rows: usize,
+}
+
+type PageRef = Arc<Mutex<Option<PageSurface>>>;
 
 /// What the IPC thread and the main thread share.
 #[derive(Default)]
@@ -89,12 +107,46 @@ struct Engine {
     shared: SharedRef,
     waker: Waker,
     chunk_handle: i32,
+    page: PageRef,
+    /// NEOWEB's surface chunk, open until the engine ends: SWGL may still point into it after the page path ends
+    kept: Option<Chunk>,
+    /// WebRender composites with SwCompositor: the page path is possible
+    composites: bool,
 }
 
 impl Engine {
-    /// `func::SURFACE`: starts the direct video path into NEOWEB's surface (slot 0), or ends it (a width of 0).
-    fn surface(&self, m: &Message) -> i32 {
+    /// `func::SURFACE`: starts the direct video path into NEOWEB's surface (slot 0), or ends it (a width of 0). WB9b: a
+    /// negative turn starts the page path instead, at row −1 − turn, `rows` rows. Either replaces the other.
+    fn surface(&mut self, m: &Message) -> i32 {
         let (w, rows, turn) = (m.int(1), m.int(2), m.int(3));
+        // the page path ends first (waiting for a paint in progress); the shared lock isn't held: paints post events
+        if self.page.lock().unwrap().take().is_some() {
+            println!("neowebe: page surface off");
+        }
+        if turn < 0 && w > 0 && rows > 0 {
+            if !self.composites {
+                return KERR_NOT_SUPPORTED;
+            }
+            media_neo::surface::set(None);
+            let chunk = match m.open_chunk(0) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("neowebe: page surface: open {e}");
+                    return e;
+                }
+            };
+            let top = (-1 - turn) as usize;
+            *self.page.lock().unwrap() = Some(PageSurface {
+                base: chunk.base() as usize,
+                stride: w as usize,
+                top,
+                rows: rows as usize,
+            });
+            self.kept = Some(chunk);
+            self.waker.wake();
+            println!("neowebe: page surface {w}x{rows} at row {top}");
+            return 0;
+        }
         if w <= 0 || rows <= 0 {
             media_neo::surface::set(None);
             println!("neowebe: video surface off");
@@ -186,6 +238,7 @@ impl Service for Engine {
     }
 
     fn disconnect(&mut self, _: ()) -> std::ops::ControlFlow<()> {
+        *self.page.lock().unwrap() = None; // before the shared lock: a paint holding the page's posts events
         let mut s = self.shared.lock().unwrap();
         if let Some(h) = s.held.take() {
             h.complete(KERR_CANCEL);
@@ -714,15 +767,18 @@ fn key(webview: &WebView, controls: &RefCell<Controls>, code: u32) {
 #[derive(Default)]
 struct Stats {
     frames: u32,
+    /// of them composited into NEOWEB's surface (WB9b)
+    direct: u32,
     paint: Duration,
     copy: Duration,
     since: Option<std::time::Instant>,
 }
 
 impl Stats {
-    fn add(&mut self, paint: Duration, copy: Duration) {
+    fn add(&mut self, paint: Duration, copy: Duration, direct: bool) {
         self.since.get_or_insert_with(std::time::Instant::now);
         self.frames += 1;
+        self.direct += u32::from(direct);
         self.paint += paint;
         self.copy += copy;
     }
@@ -733,21 +789,23 @@ impl Stats {
         {
             let n = self.frames.max(1);
             println!(
-                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms",
+                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct",
                 self.frames,
                 t.elapsed().as_millis(),
                 self.paint.as_millis() / n as u128,
-                self.copy.as_millis() / n as u128
+                self.copy.as_millis() / n as u128,
+                self.direct
             );
             *self = Self::default();
         }
     }
 }
 
-/// The two frame buffers: which frame (if any) NEOWEB still holds in each.
+/// The two frame buffers and NEOWEB's surface (WB9b): which frame (if any) NEOWEB still holds in each.
 #[derive(Default)]
 struct Buffers {
     held: [Option<u32>; 2],
+    surface: Option<u32>,
     seq: u32,
 }
 
@@ -757,7 +815,7 @@ impl Buffers {
     }
 
     fn shown(&mut self, seq: u32) {
-        for h in &mut self.held {
+        for h in self.held.iter_mut().chain([&mut self.surface]) {
             if *h == Some(seq) {
                 *h = None;
             }
@@ -835,10 +893,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     unsafe { (chunk.base() as *mut FrameHeader).write(header) };
 
     let shared: SharedRef = Arc::default();
+    let page: PageRef = Arc::default();
     let waker = Waker::default();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     {
-        let (shared, waker, chunk_handle) = (shared.clone(), waker.clone(), chunk.handle());
+        let (shared, waker, chunk_handle, page) = (shared.clone(), waker.clone(), chunk.handle(), page.clone());
         std::thread::Builder::new()
             .name("neoweb-ipc".into())
             .stack_size(64 * 1024)
@@ -856,6 +915,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     shared: shared.clone(),
                     waker: waker.clone(),
                     chunk_handle,
+                    page,
+                    kept: None,
+                    composites: crate::swgl::sw_compositor(),
                 };
                 let r = e32::rt::block_on(e32::server::serve(&server, &mut engine));
                 println!("neowebe: server ended: {r:?}");
@@ -894,6 +956,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut pending = false;
     // WB7c: the direct path just ended: the page paints again, over the video left in NEOWEB's surface
     let mut was_direct = false;
+    // WB9b: the surface rows the last frame went into (a change paints a whole frame there)
+    let mut last_page: Option<PageSurface> = None;
     let mut stats = Stats::default();
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
@@ -944,6 +1008,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             if std::mem::take(&mut s.reset) {
                 buffers.held = [None, None];
+                buffers.surface = None;
                 pending = true; // the new client sees the current page at once
             }
             s.cmds.drain(..).collect()
@@ -1143,21 +1208,54 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         let direct = media_neo::surface::active();
         pending |= was_direct && !direct;
         was_direct = direct;
+        // WB9b: the page into NEOWEB's surface rows, held through the paint (SURFACE waits for it to take them back)
+        let page_rows = page.lock().unwrap();
+        let into = *page_rows;
+        if into != last_page {
+            last_page = into;
+            pending = true; // a whole frame into the new rows (set_target asks WebRender for one)
+        }
+        let free = match into {
+            Some(_) => buffers.surface.is_none().then_some(0),
+            None => buffers.free(),
+        };
         if pending
             && !direct
             && let Some(webview) = &view
-            && let Some(i) = buffers.free()
+            && let Some(i) = free
         {
             pending = false;
+            ctx.set_target(into.map(|p| crate::swgl::Target {
+                buf: (p.base + p.top * p.stride * 4) as *mut u8,
+                stride: p.stride * 4,
+                rows: p.rows as u32,
+            }));
             check(&"before paint");
             let t0 = std::time::Instant::now();
             webview.paint();
             let t1 = std::time::Instant::now();
             check(&"after paint");
+            if let Some(p) = into {
+                stats.add(t1 - t0, Duration::ZERO, true);
+                let (w, h) = (size.width.min(p.stride as u32), size.height.min(p.rows as u32));
+                let full = servo::DeviceIntRect::from_size(webrender::api::units::DeviceIntSize::new(w as i32, h as i32));
+                let d = ctx.dirty().and_then(|d| d.intersection(&full)).unwrap_or(full);
+                buffers.seq = buffers.seq.wrapping_add(1);
+                buffers.surface = Some(buffers.seq);
+                delegate.post(Event::Frame {
+                    seq: buffers.seq,
+                    buffer: SURFACE_FRAME,
+                    width: w,
+                    height: h,
+                    dirty: Rect { x: d.min.x, y: d.min.y, w: d.width(), h: d.height() },
+                });
+            }
             // SAFETY: buffer i is inside the chunk (FrameHeader::layout), MAX_H rows of `stride` bytes, not held
             let dst = unsafe { chunk.base().add(header.offsets[i] as usize) };
-            if let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H) {
-                stats.add(t1 - t0, t1.elapsed());
+            if into.is_none()
+                && let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H)
+            {
+                stats.add(t1 - t0, t1.elapsed(), false);
                 check(&"after copy");
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.held[i] = Some(buffers.seq);
@@ -1175,6 +1273,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 });
             }
         }
+        drop(page_rows);
         stats.report();
         waker.wait(Duration::from_millis(20));
     }

@@ -6667,6 +6667,7 @@ dependencies = [
  "stylo",
  "stylo_traits",
  "surfman",
+ "webrender",
  "webrender_api",
 ]
 
@@ -8751,6 +8752,7 @@ dependencies = [
  "ureq",
  "url",
  "webpki-roots",
+ "webrender",
 ]
 
 [[package]]
@@ -8797,6 +8799,7 @@ dependencies = [
  "serde",
  "smallvec",
  "svg_fmt",
+ "swgl",
  "topological-sort",
  "tracy-rs",
  "webrender_api",
