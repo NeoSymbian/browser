@@ -22,6 +22,7 @@ use e32::sys::TPtr8;
 use engine::{Connection, Update};
 use neoapp::{App, AppEvent, Page, Query};
 use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
+use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
 use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
@@ -33,7 +34,9 @@ use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
     Suggest, TabCard, Theme,
 };
-use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Model as _, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 e32::main!(main);
 
@@ -86,6 +89,11 @@ struct Press {
 }
 
 const PRESS_MS: u64 = 500;
+/// WB9b: `Event::Frame`'s buffer for a page frame the engine composited into NEOWEB's surface rows (its `SURFACE`
+/// with turn −1 − top), and how long those rows hold still before the engine gets them (Slint's animations over the
+/// page, the header's 150 ms and the sheets', are done by then).
+const SURFACE_FRAME: u8 = 2;
+const SETTLE_MS: u64 = 300;
 /// The NOTE of a page made again after its eviction, and its "Why?" (ui.md, br2-evicted; QUERY ≤ 160 B).
 const EVICTED: &str = "Page reloaded to save memory";
 const WHY: &str = "Up to 6 pages stay loaded, so the phone keeps memory free. An older page is unloaded and loads \
@@ -112,6 +120,14 @@ struct Model {
     /// WB7c's direct path: the engine holds NEOWEB's surface and draws the playing video into it
     surface: bool,
     fingers: Fingers,
+    /// B02 (WB9b): the chrome hides while reading, driven by the page drags of `page_drag` (finger, its last surface y)
+    chrome: ChromeScroll,
+    page_drag: Option<(u8, i32)>,
+    /// WB9b: the surface rows (top, count) the engine composites the page into; the rows wanted and since when (ms);
+    /// the engine can't (KErrNotSupported: its GL-drawing switch)
+    page_rows: Option<(i32, i32)>,
+    page_want: Option<((i32, i32), u64)>,
+    page_refused: bool,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -229,6 +245,7 @@ impl Model {
             ..LiveTab::default()
         };
         self.showing_web = !t.url.is_empty() && t.url != START;
+        self.chrome.show(0.0);
         self.selection.clear();
         self.finding = false;
         self.end_edit(ui);
@@ -1070,6 +1087,7 @@ impl Model {
     }
 
     fn crash(&mut self, ui: &BrowserApp, reason: String) {
+        self.page_rows = None; // the engine's hold on the surface ended with it
         self.live.apply(Event::Crashed(reason));
         self.fingers.take();
         ui.global::<BrowserState>()
@@ -1079,6 +1097,9 @@ impl Model {
 
     fn apply(&mut self, event: Event) {
         let visit = matches!(event, Event::Url(_) | Event::Title(_));
+        if matches!(event, Event::Load(neoweb_proto::Load::Started)) {
+            self.chrome.show(0.0);
+        }
         self.live.apply(event);
         if visit && let Some(tab) = self.tabs.current {
             self.tabs.info(tab, &self.live.url, &self.live.title);
@@ -1114,6 +1135,7 @@ impl Model {
         let InputEvent::Touch { id, x, y, phase } = input else {
             return None;
         };
+        let surface_y = y;
         // full screen (WB7c): the video's controls take every touch; another element gets them turned back from
         // landscape (neoapp's dispatch_touch) and at the engine's half size (resize)
         let (x, y) = if self.showing_web && self.live.fullscreen {
@@ -1187,18 +1209,71 @@ impl Model {
                 self.press = None;
             }
         }
-        self.fingers
-            .route(id, phase, in_page)
-            .then(|| Command::Touch {
-                kind: match phase {
-                    TouchPhase::Down => TouchKind::Down,
-                    TouchPhase::Move => TouchKind::Move,
-                    TouchPhase::Up => TouchKind::Up,
-                },
-                id: id.into(),
-                x,
-                y,
-            })
+        let to_page = self.fingers.route(id, phase, in_page);
+        if to_page && !self.live.fullscreen {
+            self.dragged(ui, id, phase, surface_y);
+        }
+        to_page.then(|| Command::Touch {
+            kind: match phase {
+                TouchPhase::Down => TouchKind::Down,
+                TouchPhase::Move => TouchKind::Move,
+                TouchPhase::Up => TouchKind::Up,
+            },
+            id: id.into(),
+            x,
+            y,
+        })
+    }
+
+    /// One finger dragging the page moves the chrome (a second finger, a pinch, stops it until the next press). Surface
+    /// y, not the page's: the page moves when the chrome hides.
+    fn dragged(&mut self, ui: &BrowserApp, id: u8, phase: TouchPhase, y: i32) {
+        match (phase, self.page_drag) {
+            (TouchPhase::Down, None) => self.page_drag = Some((id, y)),
+            (TouchPhase::Down, Some(_)) => self.page_drag = None,
+            (TouchPhase::Move, Some((d, last))) if d == id => {
+                self.page_drag = Some((id, y));
+                self.chrome
+                    .dragged((last - y) as f32 / ui.global::<Theme>().get_dp());
+            }
+            (TouchPhase::Up, Some((d, _))) if d == id => self.page_drag = None,
+            _ => {}
+        }
+    }
+
+    /// B02: the chrome shows while anything but reading goes on, and scrolling starts a run afresh after it.
+    fn settle_chrome(&mut self, ui: &BrowserApp) {
+        let busy = !self.showing_web
+            || self.editing
+            || self.finding
+            || self.page_keys > 0
+            || !self.selection.is_empty()
+            || self.live.loading.active()
+            || self.live.crashed
+            || self.live.error.is_some()
+            || self.captive.is_some()
+            || ui.get_sheet_open();
+        if busy {
+            self.chrome.show(self.chrome.offset());
+        }
+    }
+
+    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it.
+    fn page_direct(&self, ui: &BrowserApp) -> bool {
+        let st = ui.global::<BrowserState>();
+        !self.page_refused
+            && self.showing_web
+            && st.get_page() == 4
+            && self.frame.is_some()
+            && !self.live.fullscreen
+            && !self.surface
+            && !self.editing
+            && !self.finding
+            && self.selection.is_empty()
+            && !ui.get_sheet_open()
+            && !st.get_tabs_open()
+            && st.get_library() == 0
+            && ui.global::<Kit>().get_layers() == 0
     }
 
     /// Put the model into the UI.
@@ -1288,8 +1363,7 @@ impl Model {
         s.set_loading(self.showing_web && self.live.loading.active());
         s.set_progress(self.live.loading.progress());
         s.set_editing(self.editing);
-        // shortcut: the chrome stays shown on live pages (no scroll offset from the engine yet); WB5
-        s.set_chrome_shown(true);
+        s.set_chrome_shown(self.chrome.shown());
         let urls = self.visited.iter().map(|(_, u)| u.as_str());
         let recents: Vec<SharedString> = start::recent(urls)
             .into_iter()
@@ -1715,6 +1789,7 @@ fn run() -> Result<(), i32> {
                 Either::Right(Either::Left(update)) => {
                     result = update.and_then(|update| match update {
                         Update::Connected => {
+                            (m.page_rows, m.page_refused) = (None, false);
                             let size = resize(&app, &ui);
                             connection.send(size.clone())?;
                             m.sent = Some(size);
@@ -1734,6 +1809,27 @@ fn run() -> Result<(), i32> {
                             }
                             Ok(())
                         }
+                        // WB9b: the page is in the surface already: show what changed
+                        Update::Event(Event::Frame {
+                            seq,
+                            buffer: SURFACE_FRAME,
+                            dirty,
+                            ..
+                        }) => {
+                            if let Some((top, rows)) = m.page_rows {
+                                let t = e32::time::fast_counter();
+                                let y = dirty.y.clamp(0, rows);
+                                let h = (dirty.y + dirty.h).clamp(y, rows) - y;
+                                let _ = app.damage(neoui_proto::Rect::new(
+                                    dirty.x.max(0),
+                                    top + y,
+                                    dirty.w.max(0) as u32,
+                                    h as u32,
+                                ));
+                                stats.add(0, us_since(t));
+                            }
+                            connection.send(Command::FrameShown { seq })
+                        }
                         Update::Event(Event::Frame {
                             seq,
                             buffer,
@@ -1741,7 +1837,9 @@ fn run() -> Result<(), i32> {
                             height,
                             ..
                         }) => {
-                            if m.showing_web {
+                            // a frame posted before the engine had the rows: Slint drawing it now would cover the
+                            // engine's own (WB9b)
+                            if m.showing_web && m.page_rows.is_none() {
                                 let t = e32::time::fast_counter();
                                 let image = connection.frame(buffer, width, height)?;
                                 m.frame = Some(image.clone());
@@ -1872,12 +1970,35 @@ fn run() -> Result<(), i32> {
                 dprintln!("neoweb: note {} {:?}", note, r);
             }
             m.lib.save();
+            m.settle_chrome(&ui);
             m.show(&ui);
             sync(&app, &ui, &mut m, &mut shown)?;
             // the page area changed (the keyboard came or went): tell the engine once
             let size = resize(&app, &ui);
             if m.sent.as_ref() != Some(&size) && connection.send(size.clone()).is_ok() {
                 m.sent = Some(size);
+            }
+            // WB9b: page frames straight into the surface while nothing of NEOWEB's lies over the page. The rows come
+            // back before Slint draws over them (and before the video path takes the surface), the page as the engine
+            // left it becoming Slint's picture again.
+            let online = matches!(connection, Connection::Online { .. });
+            let rows = (
+                ui.get_page_top_px(),
+                ui.get_page_height_px().min(ui.get_page_layout_px()),
+            );
+            let want = (online && m.page_direct(&ui)).then_some(rows);
+            if m.page_rows.is_some() && m.page_rows != want {
+                let _ = connection.surface(None);
+                if let Some((top, n)) = m.page_rows.take()
+                    && let Some(img) = snapshot(&app, top, n, ui.get_page_layout_px())
+                {
+                    m.frame = Some(img.clone());
+                    ui.global::<BrowserState>().set_frame(img);
+                }
+            }
+            let now = e32::time::millis();
+            if want.is_none() || m.page_want.map(|(r, _)| r) != want {
+                m.page_want = want.map(|r| (r, now));
             }
             // WB7c's direct path: while the controls are hidden, the playing full-screen video draws straight into the
             // surface (shortcut: the controls' own 3 s timer hides them, seen at the next event, about a second later)
@@ -1907,8 +2028,45 @@ fn run() -> Result<(), i32> {
             if let Some(copy) = framed.take() {
                 stats.add(copy, us_since(t));
             }
+            // the rows go to the engine after Slint's last drawing there, once they held still (a whole frame comes)
+            if m.page_rows.is_none()
+                && let Some((r @ (top, n), since)) = m.page_want
+                && now - since >= SETTLE_MS
+                && let Some(h) = app.surface_handle()
+            {
+                match connection.surface(Some((h, app.width as i32, n, -1 - top))) {
+                    Ok(()) => m.page_rows = Some(r),
+                    Err(e) => {
+                        dprintln!("neoweb: page surface {}", e);
+                        m.page_refused = e == e32::sys::err::KERR_NOT_SUPPORTED;
+                        m.page_want = None; // tried again once the rows hold still again
+                    }
+                }
+            }
         }
     })
+}
+
+/// WB9b: the page as the engine left it in the surface rows `top`.. (`rows` of them), `layout` rows tall: Slint's
+/// picture of it again. Rows past `rows` (under the footer) are white until the engine's next frame.
+fn snapshot(app: &App, top: i32, rows: i32, layout: i32) -> Option<slint::Image> {
+    let mut t = app.raw_target(neoui_proto::Rect::new(
+        0,
+        top,
+        app.width as u32,
+        rows.max(0) as u32,
+    ))?;
+    let (w, h, stride) = (t.rect.w as usize, t.rect.h as usize, t.stride);
+    let px = t.pixels();
+    let mut img = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, (layout as u32).max(h as u32));
+    let out = img.make_mut_slice();
+    out.fill(Rgb8Pixel::new(255, 255, 255));
+    for (y, row) in out.chunks_exact_mut(w).take(h).enumerate() {
+        for (d, &s) in row.iter_mut().zip(&px[y * stride..]) {
+            *d = Rgb8Pixel::new((s >> 16) as u8, (s >> 8) as u8, s as u8);
+        }
+    }
+    Some(slint::Image::from_rgb8(img))
 }
 
 async fn shell_event(app: &App) -> Result<AppEvent, i32> {
@@ -1948,7 +2106,7 @@ fn resize(app: &App, ui: &BrowserApp) -> Command {
     };
     Command::Resize {
         w: ui.get_page_width_px() as u32 / half,
-        h: ui.get_page_height_px() as u32 / half,
+        h: ui.get_page_layout_px() as u32 / half,
         dpr_milli: (app.dp * 1000.0 / half as f32 + 0.5) as u32,
     }
 }
