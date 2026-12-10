@@ -122,6 +122,10 @@ struct Model {
     /// B02 (WB9b): the chrome hides while reading, driven by the page drags of `page_drag` (finger, its last surface y)
     chrome: ChromeScroll,
     page_drag: Option<(u8, i32)>,
+    /// WB9b's drag log: the moves given to the engine since the last press, and its surface y
+    drag_log: (u32, i32),
+    /// when the direct path's rows are next sampled for the log (ms)
+    sample_at: u64,
     /// WB9b: the surface rows (top, count) the engine composites the page into; the rows wanted and since when (ms);
     /// the engine can't (KErrNotSupported: its GL-drawing switch)
     page_rows: Option<(i32, i32)>,
@@ -1217,6 +1221,20 @@ impl Model {
         if to_page && !self.live.fullscreen {
             self.dragged(ui, id, phase, surface_y);
         }
+        // what a drag gave the engine (Touch isn't on the command log), at its lift
+        match phase {
+            TouchPhase::Down => self.drag_log = (0, surface_y),
+            TouchPhase::Move if to_page => self.drag_log.0 += 1,
+            TouchPhase::Up => dprintln!(
+                "neoweb: touch up {} px from its press, {} moves to the page (up: {}), chrome {}, direct {}",
+                surface_y - self.drag_log.1,
+                self.drag_log.0,
+                to_page,
+                self.chrome.shown(),
+                self.page_rows.is_some()
+            ),
+            _ => {}
+        }
         to_page.then(|| Command::Touch {
             kind: match phase {
                 TouchPhase::Down => TouchKind::Down,
@@ -1817,20 +1835,35 @@ fn run() -> Result<(), i32> {
                         Update::Event(Event::Frame {
                             seq,
                             buffer: SURFACE_FRAME,
+                            width,
+                            height,
                             dirty,
-                            ..
                         }) => {
                             if let Some((top, rows)) = m.page_rows {
                                 let t = e32::time::fast_counter();
                                 let y = dirty.y.clamp(0, rows);
                                 let h = (dirty.y + dirty.h).clamp(y, rows) - y;
-                                let _ = app.damage(neoui_proto::Rect::new(
-                                    dirty.x.max(0),
-                                    top + y,
-                                    dirty.w.max(0) as u32,
-                                    h as u32,
-                                ));
+                                let r = neoui_proto::Rect::new(dirty.x.max(0), top + y, dirty.w.max(0) as u32, h as u32);
+                                if let Err(e) = app.damage(r) {
+                                    dprintln!("neoweb: damage {:?}: {}", r, e);
+                                }
                                 stats.add(0, us_since(t));
+                                // every 2 s, the engine's sample of the same rows is on its log (neowebe: direct)
+                                let now = e32::time::millis();
+                                let all = neoui_proto::Rect::new(0, top, width, height.min(rows.max(0) as u32));
+                                if now >= m.sample_at
+                                    && let Some(mut t) = app.raw_target(all)
+                                {
+                                    m.sample_at = now + 2000;
+                                    let (w, h, stride) = (t.rect.w as usize, t.rect.h as usize, t.stride);
+                                    dprintln!(
+                                        "neoweb: direct rows {}+{}, damage {:?}, rows sample {:08x}",
+                                        top,
+                                        rows,
+                                        r,
+                                        rows_sample(t.pixels(), stride, w, h)
+                                    );
+                                }
                             }
                             connection.send(Command::FrameShown { seq })
                         }
@@ -2049,6 +2082,14 @@ fn run() -> Result<(), i32> {
             }
         }
     })
+}
+
+/// WB9b's check that the engine's frames are in the rows: every 61st pixel of `h` rows `w` wide (`stride` apart),
+/// summed, as the engine's `rows_sample` does.
+fn rows_sample(px: &[u32], stride: usize, w: usize, h: usize) -> u32 {
+    (0..w * h)
+        .step_by(61)
+        .fold(0u32, |a, i| a.wrapping_add(px[i / w * stride + i % w]))
 }
 
 /// WB9b: the page as the engine left it in the surface rows `top`.. (`rows` of them), `layout` rows tall: Slint's

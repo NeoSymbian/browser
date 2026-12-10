@@ -34,7 +34,7 @@ use servo::{
     AllowOrDenyRequest, ClipboardDelegate, CookieSource, MouseButton, MouseButtonAction, MouseButtonEvent,
     MouseMoveEvent, Code, ConsoleLogLevel, CreateNewWebViewRequest, JSValue,
     PrefValue, StorageType, DevicePoint, EmbedderControl, EmbedderControlId,
-    EventLoopWaker, FilePicker, ImeEvent, InputEvent, InputMethodType, Key, KeyState,
+    EventLoopWaker, FilePicker, ImeEvent, InputEvent, InputEventId, InputEventResult, InputMethodType, Key, KeyState,
     KeyboardEvent, LoadStatus, Location, Modifiers, NamedKey, RenderingContext, SelectElement,
     SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog, StringRequest, TouchEvent, TouchEventType, TouchId,
     TouchPointerType, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
@@ -457,6 +457,13 @@ impl WebViewDelegate for Delegate {
         self.frame_ready.set(true);
     }
 
+    fn notify_input_event_handled(&self, _: WebView, id: InputEventId, result: InputEventResult) {
+        if TOUCH.get().1 == Some(id) {
+            // bits: 1 prevented by script, 2 consumed, 4 not dispatched
+            println!("neowebe: drag's first move handled, result {:#x}", result.bits());
+        }
+    }
+
     fn notify_crashed(&self, _: WebView, reason: String, _backtrace: Option<String>) {
         println!("neowebe: crashed: {reason}");
         self.post(NO_TAB, Event::Crashed(reason));
@@ -770,6 +777,8 @@ struct Stats {
     paint: Duration,
     copy: Duration,
     since: Option<std::time::Instant>,
+    /// the last direct frame: its dirty rectangle and a sample of the rows (NEOWEB logs the same sample of its own)
+    last: Option<(Rect, u32)>,
 }
 
 impl Stats {
@@ -794,9 +803,18 @@ impl Stats {
                 self.copy.as_millis() / n as u128,
                 self.direct
             );
+            if let Some((d, sum)) = self.last {
+                println!("neowebe: direct dirty {},{} {}x{}, rows sample {sum:08x}", d.x, d.y, d.w, d.h);
+            }
             *self = Self::default();
         }
     }
+}
+
+/// WB9b's check that NEOWEB sees what was composited: every 61st pixel of `h` rows `w` wide (`stride` apart), summed.
+/// NEOWEB's `rows_sample` is the same.
+fn rows_sample(px: &[u32], stride: usize, w: usize, h: usize) -> u32 {
+    (0..w * h).step_by(61).fold(0u32, |a, i| a.wrapping_add(px[i / w * stride + i % w]))
 }
 
 /// The two frame buffers and NEOWEB's surface (WB9b): which frame (if any) NEOWEB still holds in each.
@@ -827,6 +845,16 @@ fn input(webview: &WebView, d: &Delegate, cmd: Command) {
             if kind == TouchKind::Up {
                 LAST_TAP.set(Some(std::time::Instant::now()));
             }
+            let (moves, watched) = TOUCH.get();
+            TOUCH.set(match kind {
+                TouchKind::Down => (0, None),
+                TouchKind::Move => (moves + 1, watched),
+                _ => (moves, watched),
+            });
+            if kind == TouchKind::Up {
+                println!("neowebe: touch up at {x},{y} after {moves} moves");
+            }
+            let first_move = kind == TouchKind::Move && moves == 0;
             let kind = match kind {
                 TouchKind::Down => TouchEventType::Down,
                 TouchKind::Move => TouchEventType::Move,
@@ -835,7 +863,11 @@ fn input(webview: &WebView, d: &Delegate, cmd: Command) {
             };
             let point = WebViewPoint::Device(DevicePoint::new(x as f32, y as f32));
             let event = TouchEvent::new(kind, TouchId(id as i32), point, TouchPointerType::Touch);
-            webview.notify_input_event(InputEvent::Touch(event));
+            let sent = webview.notify_input_event(InputEvent::Touch(event));
+            // the first move decides whether a drag scrolls (script may prevent it): its result goes on the log
+            if first_move {
+                TOUCH.set((1, Some(sent)));
+            }
         }
         Command::Scroll { dx, dy, x, y } => {
             // WheelDelta's y > 0 scrolls up: a positive dy (reveal more below) is a negative wheel y
@@ -1238,6 +1270,12 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 let (w, h) = (size.width.min(p.stride as u32), size.height.min(p.rows as u32));
                 let full = servo::DeviceIntRect::from_size(webrender::api::units::DeviceIntSize::new(w as i32, h as i32));
                 let d = ctx.dirty().and_then(|d| d.intersection(&full)).unwrap_or(full);
+                let dirty = Rect { x: d.min.x, y: d.min.y, w: d.width(), h: d.height() };
+                // SAFETY: the rows are mapped (kept) and held (the page lock) while the page path is on
+                let rows = unsafe {
+                    std::slice::from_raw_parts((p.base + p.top * p.stride * 4) as *const u32, p.stride * h as usize)
+                };
+                stats.last = Some((dirty, rows_sample(rows, p.stride, w as usize, h as usize)));
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.surface = Some(buffers.seq);
                 delegate.post(delegate.tabs.borrow().shown.unwrap_or(NO_TAB), Event::Frame {
@@ -1245,7 +1283,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     buffer: SURFACE_FRAME,
                     width: w,
                     height: h,
-                    dirty: Rect { x: d.min.x, y: d.min.y, w: d.width(), h: d.height() },
+                    dirty,
                 });
             }
             // SAFETY: buffer i is inside the chunk (FrameHeader::layout), MAX_H rows of `stride` bytes, not held
@@ -1368,6 +1406,9 @@ thread_local!(static SEL: std::cell::Cell<Option<SelEnds>> = const { std::cell::
 
 // When the user last lifted a finger from the page (a download a page asks for must follow one).
 thread_local!(static LAST_TAP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+
+// WB9b: the page drag going on: its moves so far, and its first move's event (Servo says how it was handled).
+thread_local!(static TOUCH: std::cell::Cell<(u32, Option<InputEventId>)> = const { std::cell::Cell::new((0, None)) });
 
 type Deferred = Box<dyn FnOnce()>;
 
