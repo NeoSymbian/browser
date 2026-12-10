@@ -378,6 +378,11 @@ impl Delegate {
         }
     }
 
+    /// A navigation asked of `view` (load, reload, back, forward): its load's start for the `neowebe: load` line.
+    fn load_start(&self, view: &WebView) {
+        self.load_started.borrow_mut().insert(view.id(), std::time::Instant::now());
+    }
+
     fn shown(&self, view: &WebView) -> bool {
         let tabs = self.tabs.borrow();
         tabs.shown_view().is_some_and(|v| v.id() == view.id())
@@ -392,16 +397,20 @@ impl WebViewDelegate for Delegate {
             LoadStatus::Complete | LoadStatus::Stopped => Load::Complete,
         };
         // WB8d's measure: `neowebe: load Complete MS URL`, MS from Started (the time NEOWEB shows the page loading)
+        // (WB9b) or from the command that started it: Servo doesn't always report Started; the entry goes at the end
         let mut started = self.load_started.borrow_mut();
         if matches!(status, LoadStatus::Started) {
             // a page that goes takes its editing host's focus with it (WB9c)
             self.controls.borrow_mut().editable = false;
-            started.insert(view.id(), std::time::Instant::now());
+            started.entry(view.id()).or_insert_with(std::time::Instant::now);
         } else if let Some(t) = started.get(&view.id()) {
             let url = view.url().map(|u| u.to_string()).unwrap_or_default();
             let line = format!("neowebe: load {status:?} {} ms {url}", t.elapsed().as_millis());
             // the debug port takes under 256 bytes a line
             println!("{}", &line[..line.floor_char_boundary(240)]);
+            if matches!(load, Load::Complete) {
+                started.remove(&view.id());
+            }
         }
         drop(started);
         self.page(&view, Event::Load(load));
@@ -1007,7 +1016,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let open = |tab: u32, url: Option<url::Url>, size: PhysicalSize<u32>| {
         let exists = delegate.tabs.borrow().get(tab).is_some();
         match (exists, url) {
-            (true, Some(u)) => delegate.tabs.borrow().get(tab).unwrap().view.load(u),
+            (true, Some(u)) => {
+                let view = delegate.tabs.borrow().get(tab).unwrap().view.clone();
+                delegate.load_start(&view);
+                view.load(u);
+            }
             (true, None) => {}
             (false, Some(u)) => {
                 ctx.resize(size);
@@ -1019,6 +1032,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     .user_content_manager(user_content.clone())
                     .build();
                 view.set_page_zoom(zoom.get());
+                delegate.load_start(&view);
                 delegate.tabs.borrow_mut().add(tab, view);
             }
             (false, None) => return,
@@ -1138,13 +1152,16 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                             if let Some(t) = delegate.tabs.borrow_mut().of(&view) {
                                 t.error = None;
                             }
+                            delegate.load_start(&view);
                             view.reload()
                         }
                         Command::Stop => view.evaluate_javascript("window.stop()", |_| {}),
                         Command::Back => {
+                            delegate.load_start(&view);
                             view.go_back(1);
                         }
                         Command::Forward => {
+                            delegate.load_start(&view);
                             view.go_forward(1);
                         }
                         // the list a long-press of ← or → shows, and a step through it (1.8)
@@ -1158,9 +1175,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                             }
                         }
                         Command::Go(n) if n < 0 => {
+                            delegate.load_start(&view);
                             view.go_back(n.unsigned_abs() as usize);
                         }
                         Command::Go(n) if n > 0 => {
+                            delegate.load_start(&view);
                             view.go_forward(n as usize);
                         }
                         Command::Go(_) => {}
@@ -1244,6 +1263,12 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         if into != last_page {
             last_page = into;
             pending = true; // a whole frame into the new rows (set_target asks WebRender for one)
+            // now, not at the next paint: Servo composites nowhere else than the rows NEOWEB holds now
+            ctx.set_target(into.map(|p| crate::swgl::Target {
+                buf: (p.base + p.top * p.stride * 4) as *mut u8,
+                stride: p.stride * 4,
+                rows: p.rows as u32,
+            }));
         }
         let free = match into {
             Some(_) => buffers.surface.is_none().then_some(0),
@@ -1255,21 +1280,22 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             && let Some(i) = free
         {
             pending = false;
-            ctx.set_target(into.map(|p| crate::swgl::Target {
-                buf: (p.base + p.top * p.stride * 4) as *mut u8,
-                stride: p.stride * 4,
-                rows: p.rows as u32,
-            }));
             check(&"before paint");
+            let _ = ctx.dirty(); // only this paint's composite counts
             let t0 = std::time::Instant::now();
             webview.paint();
             let t1 = std::time::Instant::now();
             check(&"after paint");
-            if let Some(p) = into {
-                stats.add(t1 - t0, Duration::ZERO, true);
+            // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
+            let shown_rect = into.and_then(|p| {
                 let (w, h) = (size.width.min(p.stride as u32), size.height.min(p.rows as u32));
                 let full = servo::DeviceIntRect::from_size(webrender::api::units::DeviceIntSize::new(w as i32, h as i32));
-                let d = ctx.dirty().and_then(|d| d.intersection(&full)).unwrap_or(full);
+                ctx.dirty().and_then(|d| d.intersection(&full)).map(|d| (p, w, h, d))
+            });
+            if into.is_some() {
+                stats.add(t1 - t0, Duration::ZERO, shown_rect.is_some());
+            }
+            if let Some((p, w, h, d)) = shown_rect {
                 let dirty = Rect { x: d.min.x, y: d.min.y, w: d.width(), h: d.height() };
                 // SAFETY: the rows are mapped (kept) and held (the page lock) while the page path is on
                 let rows = unsafe {

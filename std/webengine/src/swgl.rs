@@ -119,7 +119,7 @@ impl SwglRenderingContext {
         }
     }
 
-    /// The rectangle the last frame composited (page px), if it was composited by SwCompositor.
+    /// The rectangle the last frame composited (page px; empty: nothing changed), if SwCompositor composited one.
     pub fn dirty(&self) -> Option<DeviceIntRect> {
         self.shared.dirty.take()
     }
@@ -213,7 +213,8 @@ impl RenderingContext for SwglRenderingContext {
     }
 
     fn needs_full_composite(&self) -> bool {
-        self.shared.full.take()
+        // kept until a frame is composited (start_compositing): a render that composites nothing leaves it set
+        self.shared.full.get()
     }
 
     fn gleam_gl_api(&self) -> Rc<dyn Gl> {
@@ -293,15 +294,27 @@ impl Compositor for Frames {
             .get()
             .map_or(size.height, |t| t.rows.min(size.height));
         let view = DeviceIntRect::from_size(DeviceIntSize::new(size.width as i32, rows as i32));
-        // SwCompositor composites only the union of the dirty rectangles; all of it when there are none
+        // no dirty rectangle: nothing changed, and SwCompositor composites nothing (our webrender, WB9b)
+        if dirty.is_empty() {
+            s.dirty.set(Some(DeviceIntRect::zero()));
+            return;
+        }
+        // a new target holds someone else's pixels (Slint's picture of the page): all of it is cleared, not only
+        // what no opaque tile covers, so nothing of it outlives the first frame
+        let full = s.full.replace(false);
         let union = dirty.iter().fold(DeviceIntRect::zero(), |a, r| a.union(r));
-        let area = if union.is_empty() {
+        let area = if full {
             view
         } else {
             union.intersection(&view).unwrap_or_default()
         };
         s.dirty.set(Some(area));
-        for r in uncovered(area, opaque) {
+        let bare = if full {
+            vec![area]
+        } else {
+            uncovered(area, opaque)
+        };
+        for r in bare {
             s.context.clear_color_rect(
                 0,
                 r.min.x,
