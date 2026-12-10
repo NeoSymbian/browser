@@ -1927,7 +1927,12 @@ fn run() -> Result<(), i32> {
                             // The engine may publish its initial blank document before the first Load: only a shown
                             // page takes events (an empty address never blanks the one typed).
                             if m.showing_web && !matches!(&event, Event::Url(u) if u.is_empty()) {
+                                let was = m.playing();
                                 m.apply(event);
+                                // an ended video gets its controls back, which also ends the direct path below
+                                if media::stopped(was, m.live.media.as_ref()) {
+                                    ui.global::<BrowserState>().set_video_controls(true);
+                                }
                                 m.show(&ui);
                             }
                             Ok(())

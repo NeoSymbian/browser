@@ -32,6 +32,12 @@ pub fn seek_ms(permille: i32, dur_ms: u32) -> u32 {
     (u64::from(dur_ms) * permille.clamp(0, 1000) as u64 / 1000) as u32
 }
 
+/// The video stopped by itself (it ended, or the page paused it) after `was_playing`: the full-screen controls come
+/// back, as after their own Pause, so an ended video isn't left as a still picture with nothing to tap (WB9d).
+pub fn stopped(was_playing: bool, now: Option<&Media>) -> bool {
+    was_playing && !now.is_some_and(|m| m.playing)
+}
+
 /// The media script's line after [`MARK`], with the page's title and site; `None` if it is malformed.
 pub fn report(line: &str, title: &str, domain: &str) -> Option<Media> {
     let mut n = line.split(' ').map(|v| v.parse::<u32>().ok());
@@ -90,5 +96,20 @@ mod tests {
         assert!(report("1 2 3", "", "").is_none());
         assert!(report("1 2 3 4 5 6", "", "").is_none());
         assert!(report("1 -2 3 4 5", "", "").is_none());
+    }
+
+    #[test]
+    fn an_end_brings_the_controls_back() {
+        let playing = report("1 19000 20000 20000 100", "", "").unwrap();
+        // media.js's line once the video ended (paused or ended: not playing), at its end
+        let ended = report("0 20000 20000 20000 100", "", "").unwrap();
+        assert!(stopped(playing.playing, Some(&ended)));
+        assert!(stopped(true, None), "the media went away");
+        assert!(!stopped(true, Some(&playing)), "still playing");
+        assert!(
+            !stopped(false, Some(&ended)),
+            "a paused video's next report"
+        );
+        assert!(!stopped(false, Some(&playing)), "a replay");
     }
 }
