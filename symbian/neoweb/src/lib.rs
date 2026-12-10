@@ -28,7 +28,8 @@ use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
 use neoweb_core::{Header, LiveTab, START, Security, count_label, media, safety, start};
 use neoweb_proto::{
-    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SelectItem, SelectOp, TouchKind,
+    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME, SelectItem,
+    SelectOp, TouchKind,
 };
 use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
@@ -89,10 +90,8 @@ struct Press {
 }
 
 const PRESS_MS: u64 = 500;
-/// WB9b: `Event::Frame`'s buffer for a page frame the engine composited into NEOWEB's surface rows (its `SURFACE`
-/// with turn −1 − top), and how long those rows hold still before the engine gets them (Slint's animations over the
-/// page, the header's 150 ms and the sheets', are done by then).
-const SURFACE_FRAME: u8 = 2;
+/// WB9b: how long the page's surface rows hold still before the engine gets them (Slint's animations over the page,
+/// the header's 150 ms and the sheets', are done by then).
 const SETTLE_MS: u64 = 300;
 /// The NOTE of a page made again after its eviction, and its "Why?" (ui.md, br2-evicted; QUERY ≤ 160 B).
 const EVICTED: &str = "Page reloaded to save memory";
@@ -1087,6 +1086,11 @@ impl Model {
     }
 
     fn crash(&mut self, ui: &BrowserApp, reason: String) {
+        // the engine's connection ends here too ("engine IPC <error>"): say why (debug lines stay under 256 bytes)
+        dprintln!(
+            "neoweb: crash: {}",
+            &reason[..reason.floor_char_boundary(160)]
+        );
         self.page_rows = None; // the engine's hold on the surface ended with it
         self.live.apply(Event::Crashed(reason));
         self.fingers.take();

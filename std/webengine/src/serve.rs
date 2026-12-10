@@ -28,7 +28,7 @@ use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
     Command, DialogKind, Event, FrameHeader, Load, MediaOp, NO_TAB, PageErrorKind, PressKind, Rect, SelectItem,
-    SelectOp, TouchKind, func,
+    SelectOp, SURFACE_FRAME, TouchKind, func,
 };
 use servo::{
     AllowOrDenyRequest, ClipboardDelegate, CookieSource, MouseButton, MouseButtonAction, MouseButtonEvent,
@@ -51,8 +51,6 @@ const KERR_CANCEL: i32 = -3;
 const KERR_NOT_SUPPORTED: i32 = -5;
 const KERR_ARGUMENT: i32 = -6;
 const KERR_IN_USE: i32 = -14;
-/// [`Event::Frame`]'s buffer for a page frame composited into NEOWEB's surface (WB9b).
-pub const SURFACE_FRAME: u8 = 2;
 
 /// NEOWEB's surface rows the page goes into (WB9b): `SURFACE` with turn −1 − `top`. The main thread holds the lock while
 /// it paints, so taking the rows back waits for a frame in progress.

@@ -72,6 +72,9 @@ pub const ENGINE_TABS: u32 = 0x8000_0000;
 pub const EVENT_MAX: usize = 4096;
 /// The tab of an event about no tab (1.8): downloads, the engine.
 pub const NO_TAB: u32 = u32::MAX;
+/// [`Event::Frame`]'s buffer for a page frame the engine composited straight into NEOWEB's surface rows (WB9b: given
+/// with `SURFACE` and a negative turn, the page's top row being −1 − turn); NEOWEB damages `dirty` there.
+pub const SURFACE_FRAME: u8 = 2;
 /// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
 const PART_HEAD: usize = 5;
 /// The longest event NEOWEB joins from parts (a bad engine can't make it hold more).
@@ -341,7 +344,7 @@ pub enum Load {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Load(Load),
-    /// Frame `seq` is in buffer `buffer` (0 or 1), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
+    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
     /// `dirty` changed since the previous frame.
     Frame {
         seq: u32,
@@ -986,7 +989,7 @@ impl Event {
             1 => Event::Frame {
                 seq: r.u32()?,
                 buffer: match r.u8()? {
-                    b @ (0 | 1) => b,
+                    b @ (0 | 1 | SURFACE_FRAME) => b,
                     _ => return Err(BadMessage),
                 },
                 width: r.u32()?,
@@ -1343,6 +1346,18 @@ mod tests {
                     y: 10,
                     w: 1080,
                     h: 200,
+                },
+            },
+            Event::Frame {
+                seq: 10,
+                buffer: SURFACE_FRAME,
+                width: 1080,
+                height: 1749,
+                dirty: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1080,
+                    h: 1749,
                 },
             },
             Event::Url("file:///c:/pages/a.html".to_string()),
