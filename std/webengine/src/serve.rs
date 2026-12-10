@@ -1242,7 +1242,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 let d = ctx.dirty().and_then(|d| d.intersection(&full)).unwrap_or(full);
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.surface = Some(buffers.seq);
-                delegate.post(Event::Frame {
+                delegate.post(delegate.tabs.borrow().shown.unwrap_or(NO_TAB), Event::Frame {
                     seq: buffers.seq,
                     buffer: SURFACE_FRAME,
                     width: w,
