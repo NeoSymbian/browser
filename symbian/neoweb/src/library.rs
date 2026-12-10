@@ -661,18 +661,13 @@ fn bare(url: &str) -> &str {
 
 /// A library row: title (or address), detail, a letter badge coloured by the site.
 fn row(title: &str, url: &str, detail: &str) -> BookmarkRow {
-    let domain = library::domain(url);
     BookmarkRow {
         title: if title.is_empty() { bare(url) } else { title }.into(),
         detail: detail.into(),
-        letter: String::from(
-            domain
-                .chars()
-                .next()
-                .map_or('·', |c| c.to_ascii_uppercase()),
-        )
-        .as_str()
-        .into(),
-        color: slint::Color::from_argb_encoded(crate::badge(&domain)),
+        letter: neoweb_core::site_letter(url)
+            .unwrap_or("·".into())
+            .as_str()
+            .into(),
+        color: slint::Color::from_argb_encoded(crate::badge(&neoweb_core::site(url))),
     }
 }
