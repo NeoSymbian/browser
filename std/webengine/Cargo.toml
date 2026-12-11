@@ -35,9 +35,15 @@ dpi = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # WebRender's software GL (the versions Servo 0.8 locks: gleam 0.15.1, glow 0.17, surfman 0.14)
 swgl = "0.70"
+# WB9b: SWGL's compositor (SwCompositor) for Servo's painter: tiles blitted on two threads, into NEOWEB's surface
+webrender = { version = "0.70", features = ["sw_compositor"] }
 gleam = "0.15"
 glow = "0.17"
 surfman = { version = "0.14", default-features = false }
 # getrandom for every version in the graph, over the kernel's secure RNG (src/random.rs)
 getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 getrandom03 = { package = "getrandom", version = "0.3" }
+
+[features]
+# WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); on unless JIT_OFF exists (WB9b)
+jit = ["servo/js_jit"]

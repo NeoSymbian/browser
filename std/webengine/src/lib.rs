@@ -34,7 +34,7 @@ use servo::{
 
 e32::main!(main);
 
-/// Interpreter-only JavaScript: the engine is built without the JIT (WB3).
+/// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on unless JIT_OFF is there (WB9b).
 const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("js_disable_jit", true),
     ("js_baseline_interpreter_enabled", false),
@@ -65,6 +65,18 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("dom_media_source_enabled", true),
     // CSS masks (WB8c): icons drawn as `background: currentColor` + `mask-image` were solid squares
     ("layout_css_masking_enabled", true),
+];
+
+/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on (Ion, wasm and
+/// asm.js stay off) unless this file is in the engine's private folder. The engine writes or deletes it when Settings'
+/// JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its next start.
+pub(crate) const JIT_OFF: &str = "C:/Private/e0007008/jit.off";
+#[cfg(feature = "jit")]
+const BASELINE_PREFS: &[(&str, bool)] = &[
+    ("js_disable_jit", false),
+    ("js_baseline_interpreter_enabled", true),
+    ("js_baseline_jit_enabled", true),
+    ("js_native_regex_enabled", true),
 ];
 
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
@@ -232,6 +244,15 @@ pub(crate) fn start_servo(
     let mut prefs = Preferences::default();
     for (name, value) in INTERPRETER_PREFS {
         prefs.set_value(name, PrefValue::Bool(*value));
+    }
+    #[cfg(feature = "jit")]
+    if std::path::Path::new(JIT_OFF).exists() {
+        println!("neowebe: jit off (setting)");
+    } else {
+        for (name, value) in BASELINE_PREFS {
+            prefs.set_value(name, PrefValue::Bool(*value));
+        }
+        println!("neowebe: jit on (baseline)");
     }
     prefs.user_agent = MOBILE_AGENT.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));

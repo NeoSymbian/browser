@@ -275,6 +275,7 @@ export component LibraryView inherits Rectangle {
     in property <int> cookies: 1;
     in-out property <bool> desktop;
     in-out property <bool> javascript: true;
+    in-out property <bool> jit: true;
     in-out property <bool> background-media;
     in-out property <bool> unsafe-certs;
     callback act(string, int);
@@ -642,7 +643,7 @@ export component LibraryView inherits Rectangle {
                 }
                 SettingRow {
                     title: "JavaScript";
-                    detail: root.javascript ? "On · interpreter only, no JIT" : "Off";
+                    detail: root.javascript ? "On" : "Off";
                     has-switch: true;
                     on <=> root.javascript;
                     tap => {
@@ -651,6 +652,20 @@ export component LibraryView inherits Rectangle {
                     }
                     toggled(on) => {
                         root.act("set-js", on ? 1 : 0);
+                    }
+                }
+                // WB9b: the engine takes it at its next start (Servo's JIT prefs are set when it is built)
+                SettingRow {
+                    title: "JavaScript JIT";
+                    detail: root.jit ? "Faster scripts; applies after a restart" : "Interpreter only; applies after a restart";
+                    has-switch: true;
+                    on <=> root.jit;
+                    tap => {
+                        root.jit = !root.jit;
+                        root.act("set-jit", root.jit ? 1 : 0);
+                    }
+                    toggled(on) => {
+                        root.act("set-jit", on ? 1 : 0);
                     }
                 }
                 SettingRow {
@@ -715,7 +730,7 @@ export component LibraryView inherits Rectangle {
                 }
                 AboutRow {
                     title: "Engine";
-                    detail: "Servo 0.8.0 · WebRender in software · SpiderMonkey, interpreter only";
+                    detail: "Servo 0.8.0 · WebRender in software · SpiderMonkey with the Baseline JIT";
                 }
                 AboutRow {
                     title: "Media";

@@ -61,6 +61,16 @@ pub struct PageError {
 }
 
 impl LiveTab {
+    /// A tab being shown: its address and title, nothing of the tab shown before (no back or forward until the engine
+    /// says). The start page is no address: → on it goes forward to a page only when the tab has one.
+    pub fn of(url: &str, title: &str) -> Self {
+        Self {
+            url: if url == START { "" } else { url }.into(),
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
     /// Apply a protocol event to the tab. Frame pixels and controls are handled by the UI process.
     pub fn apply(&mut self, event: Event) {
         if self.crashed {
@@ -209,6 +219,30 @@ impl Header {
     }
 }
 
+/// The site's name in an address, which its badge's letter and colour come from (B03: "wikipedia" for
+/// en.wikipedia.org, "bbc" for www.bbc.co.uk): the label before the last one, or before the last two under a country
+/// code with a generic second level ("co.uk"). An IP address, a one-label host or a local file is itself.
+pub fn site(url: &str) -> String {
+    let host = Header::of(url).domain;
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n < 2 || host.contains([':', '/']) || labels[n - 1].bytes().all(|b| b.is_ascii_digit()) {
+        return host;
+    }
+    // shortcut: a few generic second levels, not the public suffix list; take the list if a site shows a wrong letter
+    const SECOND: [&str; 9] = ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"];
+    let cc_second = n >= 3 && labels[n - 1].len() == 2 && SECOND.contains(&labels[n - 2]);
+    labels[n - if cc_second { 3 } else { 2 }].into()
+}
+
+/// A badge's letter: the first letter or digit of [`site`], upper case; None without one (the start page).
+pub fn site_letter(url: &str) -> Option<String> {
+    site(url)
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+}
+
 /// The count drawn inside the footer's Opened pages icon: "9+" past nine (`br2-footer-states`).
 pub fn count_label(pages: usize) -> String {
     if pages > 9 {
@@ -264,6 +298,29 @@ impl Engine for FakeEngine {
 mod tests {
     use super::*;
     use neoweb_proto::Load;
+
+    #[test]
+    fn a_badge_takes_the_sites_name_not_the_hosts_first_letter() {
+        let letter = |u| site_letter(u).unwrap_or_default();
+        assert_eq!(letter("https://en.wikipedia.org/wiki/Nokia"), "W");
+        assert_eq!(letter("https://www.bbc.com/news"), "B");
+        assert_eq!(letter("https://www.bbc.co.uk/news"), "B");
+        assert_eq!(letter("https://m.youtube.com/"), "Y");
+        assert_eq!(letter("https://www.bbc.de/"), "B");
+        assert_eq!(letter("https://github.com/NeoSymbian"), "G");
+        assert_eq!(site("https://de.wikipedia.org/"), "wikipedia");
+        assert_eq!(site("http://192.168.3.20:8080/"), "192.168.3.20:8080");
+        assert_eq!(site("http://localhost/"), "localhost");
+        assert_eq!(letter("file:///C:/data/a.html"), "F");
+        assert_eq!(site_letter(START), None);
+    }
+
+    #[test]
+    fn a_new_tab_offers_no_forward() {
+        let t = LiveTab::of(START, "");
+        assert!(t.url.is_empty() && !t.back && !t.forward);
+        assert_eq!(LiveTab::of("https://a.org/", "A").url, "https://a.org/");
+    }
 
     #[test]
     fn live_load_follows_engine_milestones() {

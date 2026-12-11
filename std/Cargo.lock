@@ -2265,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "glsl-to-cxx"
 version = "0.70.1"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "glsl",
 ]
@@ -3766,7 +3766,7 @@ dependencies = [
 [[package]]
 name = "mozjs"
 version = "0.26.13"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "bindgen",
  "cc",
@@ -3780,7 +3780,7 @@ dependencies = [
 [[package]]
 name = "mozjs_collator_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "arraystring",
  "arrayvec",
@@ -3794,7 +3794,7 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_collator"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "displaydoc",
  "icu_locale",
@@ -3814,12 +3814,12 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_collator_data"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 
 [[package]]
 name = "mozjs_icu_collections"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "displaydoc",
  "icu_casemap",
@@ -3833,7 +3833,7 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_normalizer"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "displaydoc",
  "icu_properties",
@@ -3850,12 +3850,12 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_normalizer_data"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 
 [[package]]
 name = "mozjs_locale_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "cbindgen",
  "icu_locale",
@@ -3864,7 +3864,7 @@ dependencies = [
 [[package]]
 name = "mozjs_normalizer_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "cbindgen",
  "encoding_rs",
@@ -3876,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "mozjs_properties_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "cbindgen",
  "icu_casemap",
@@ -3887,7 +3887,7 @@ dependencies = [
 [[package]]
 name = "mozjs_sys"
 version = "153.6.0-1"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "bindgen",
  "cc",
@@ -3909,7 +3909,7 @@ dependencies = [
 [[package]]
 name = "mozjs_unicode_bidi_ffi"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "cbindgen",
  "icu_properties",
@@ -3919,7 +3919,7 @@ dependencies = [
 [[package]]
 name = "mozjs_utf16_iter"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "mozjs_icu_collections",
 ]
@@ -3927,7 +3927,7 @@ dependencies = [
 [[package]]
 name = "mozjs_utf8_iter"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=dcaf050e6e283fbc34379c06879d21b11d0b0aa3#dcaf050e6e283fbc34379c06879d21b11d0b0aa3"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=3a23d16c57d726f3fadda4a57bb79bb959b2ed56#3a23d16c57d726f3fadda4a57bb79bb959b2ed56"
 dependencies = [
  "mozjs_icu_collections",
 ]
@@ -4516,7 +4516,7 @@ dependencies = [
 [[package]]
 name = "peek-poke"
 version = "0.3.0"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "euclid",
  "peek-poke-derive",
@@ -4525,7 +4525,7 @@ dependencies = [
 [[package]]
 name = "peek-poke-derive"
 version = "0.3.0"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6667,6 +6667,7 @@ dependencies = [
  "stylo",
  "stylo_traits",
  "surfman",
+ "webrender",
  "webrender_api",
 ]
 
@@ -7640,7 +7641,7 @@ checksum = "e454d048db5527d000bfddb77bd072bbf3a1e2ae785f16d9bd116e07c2ab45eb"
 [[package]]
 name = "swgl"
 version = "0.70.1"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "cc",
  "gleam",
@@ -8751,6 +8752,7 @@ dependencies = [
  "ureq",
  "url",
  "webpki-roots",
+ "webrender",
 ]
 
 [[package]]
@@ -8774,7 +8776,7 @@ dependencies = [
 [[package]]
 name = "webrender"
 version = "0.70.1"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "allocator-api2",
  "bincode",
@@ -8797,6 +8799,7 @@ dependencies = [
  "serde",
  "smallvec",
  "svg_fmt",
+ "swgl",
  "topological-sort",
  "tracy-rs",
  "webrender_api",
@@ -8809,7 +8812,7 @@ dependencies = [
 [[package]]
 name = "webrender_api"
 version = "0.70.0"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -8828,7 +8831,7 @@ dependencies = [
 [[package]]
 name = "webrender_build"
 version = "0.70.1"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "bitflags 2.13.2",
  "lazy_static",
@@ -9190,7 +9193,7 @@ dependencies = [
 [[package]]
 name = "wr_glyph_rasterizer"
 version = "0.70.1"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
@@ -9214,7 +9217,7 @@ dependencies = [
 [[package]]
 name = "wr_malloc_size_of"
 version = "0.2.2"
-source = "git+https://github.com/NeoSymbian/webrender?branch=wb7-int#04015af2b49dbd91d32a21270d0c6bb05458ae1f"
+source = "git+https://github.com/NeoSymbian/webrender?branch=wb9b#cc6d42d134a2ea61c39629e250dfa276cd43634b"
 dependencies = [
  "app_units",
  "euclid",

@@ -712,6 +712,8 @@ pub struct Settings {
     pub text_size: u8,
     pub desktop_site: bool,
     pub javascript: bool,
+    /// The JavaScript JIT (WB9b): on by default; the engine applies it from its next start.
+    pub jit: bool,
     pub cookies: Cookies,
     /// B10: certificate errors offer "Open the site anyway (unsafe)".
     pub allow_unsafe_certs: bool,
@@ -726,6 +728,7 @@ impl Default for Settings {
             text_size: 100,
             desktop_site: false,
             javascript: true,
+            jit: true,
             cookies: Cookies::BlockThirdParty,
             allow_unsafe_certs: false,
             background_media: false,
@@ -746,6 +749,7 @@ impl Settings {
         line(&mut out, &["text-size", &self.text_size.to_string()]);
         line(&mut out, &["desktop-site", b(self.desktop_site)]);
         line(&mut out, &["javascript", b(self.javascript)]);
+        line(&mut out, &["jit", b(self.jit)]);
         let cookies = match self.cookies {
             Cookies::AllowAll => "allow-all",
             Cookies::BlockThirdParty => "block-third-party",
@@ -784,6 +788,7 @@ impl Settings {
                 ("cookies", _) if v == "block-third-party" => s.cookies = Cookies::BlockThirdParty,
                 ("desktop-site", Some(f)) => s.desktop_site = f,
                 ("javascript", Some(f)) => s.javascript = f,
+                ("jit", Some(f)) => s.jit = f,
                 ("allow-unsafe-certs", Some(f)) => s.allow_unsafe_certs = f,
                 ("background-media", Some(f)) => s.background_media = f,
                 _ => {}
@@ -1002,13 +1007,16 @@ mod tests {
     fn settings_defaults_round_trip_and_bad_values() {
         let s = Settings::default();
         assert_eq!(s.engine, SearchEngine::DuckDuckGo);
-        assert!(s.javascript && !s.allow_unsafe_certs && !s.desktop_site);
+        assert!(s.javascript && s.jit && !s.allow_unsafe_certs && !s.desktop_site);
+        // settings saved before WB9b have no jit line: the JIT stays on
+        assert!(Settings::decode("javascript\t0\n").jit);
         assert_eq!(Settings::decode(""), s);
         let t = Settings {
             engine: SearchEngine::Startpage,
             text_size: 130,
             desktop_site: true,
             javascript: false,
+            jit: false,
             cookies: Cookies::AllowAll,
             allow_unsafe_certs: true,
             background_media: true,

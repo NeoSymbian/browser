@@ -28,7 +28,7 @@ pub fn now() -> i64 {
     utc + i64::from(offset)
 }
 
-fn load(name: &str) -> String {
+pub(crate) fn load(name: &str) -> String {
     let read = || -> Result<String, i32> {
         let fs = Fs::connect()?;
         let f = File::open(
@@ -44,7 +44,7 @@ fn load(name: &str) -> String {
     read().unwrap_or_default()
 }
 
-fn save(name: &str, text: &str) -> Result<(), i32> {
+pub(crate) fn save(name: &str, text: &str) -> Result<(), i32> {
     // a temporary file replaces the old one only once written: a full disk keeps the old library (review #12)
     let write = || -> Result<(), i32> {
         let fs = Fs::connect()?;
@@ -212,11 +212,12 @@ impl Library {
         ]
     }
 
-    /// The JavaScript switch and the cookie rule for the engine (1.6, WB8e).
+    /// The JavaScript switch, the cookie rule (1.6, WB8e) and the JIT switch (1.9, WB9b) for the engine.
     fn prefs(&self) -> Command {
         Command::Prefs {
             js: self.settings.javascript,
             cookies: self.settings.cookies as u8,
+            jit: self.settings.jit,
         }
     }
 
@@ -311,6 +312,7 @@ impl Library {
         s.set_settings_cookies(st.cookies as i32);
         s.set_settings_desktop(st.desktop_site);
         s.set_settings_js(st.javascript);
+        s.set_settings_jit(st.jit);
         s.set_settings_bg_media(st.background_media);
         s.set_settings_unsafe(st.allow_unsafe_certs);
     }
@@ -472,6 +474,11 @@ impl Library {
             // the engine applies JavaScript from the next load, the cookie rule at once (the servo fork's prefs)
             "set-js" => {
                 self.settings.javascript = i != 0;
+                out.push(self.prefs());
+            }
+            // the engine keeps it for its next start
+            "set-jit" => {
+                self.settings.jit = i != 0;
                 out.push(self.prefs());
             }
             "set-cookies" => {
@@ -654,18 +661,13 @@ fn bare(url: &str) -> &str {
 
 /// A library row: title (or address), detail, a letter badge coloured by the site.
 fn row(title: &str, url: &str, detail: &str) -> BookmarkRow {
-    let domain = library::domain(url);
     BookmarkRow {
         title: if title.is_empty() { bare(url) } else { title }.into(),
         detail: detail.into(),
-        letter: String::from(
-            domain
-                .chars()
-                .next()
-                .map_or('·', |c| c.to_ascii_uppercase()),
-        )
-        .as_str()
-        .into(),
-        color: slint::Color::from_argb_encoded(crate::badge(&domain)),
+        letter: neoweb_core::site_letter(url)
+            .unwrap_or("·".into())
+            .as_str()
+            .into(),
+        color: slint::Color::from_argb_encoded(crate::badge(&neoweb_core::site(url))),
     }
 }
