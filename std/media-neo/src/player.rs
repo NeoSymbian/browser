@@ -1074,6 +1074,11 @@ fn audio_thread(s: Arc<Shared>) {
     }
 }
 
+/// The position reported at the end of the stream: the duration when it is known (finite), never before the clock.
+fn end_position(clock: f64, duration: Option<f64>) -> f64 {
+    duration.filter(|d| d.is_finite()).map_or(clock, |d| d.max(clock))
+}
+
 /// Position reports, the media boost, buffering and the end.
 fn control(s: Arc<Shared>) {
     let mut last_pos = Instant::now();
@@ -1081,7 +1086,7 @@ fn control(s: Arc<Shared>) {
     let mut starved_since: Option<Instant> = None;
     let mut buffering = false;
     loop {
-        let (playing, end) = {
+        let (playing, end, duration) = {
             let mut c = s.ctl();
             if c.stopped {
                 return;
@@ -1090,11 +1095,13 @@ fn control(s: Arc<Shared>) {
             if end {
                 c.ended = true;
             }
-            (c.playing(), end)
+            (c.playing(), end, c.duration)
         };
         if end {
             s.clock.run(false);
-            s.send(PlayerEvent::PositionChanged(s.clock.now_us() as f64 / 1e6));
+            // the clock stops at the last picture (19.967 s of 20): Servo's "ended playback" wants position >= duration
+            let at = s.clock.now_us() as f64 / 1e6;
+            s.send(PlayerEvent::PositionChanged(end_position(at, duration)));
             s.send(PlayerEvent::EndOfStream);
         }
         if playing {
@@ -1130,6 +1137,14 @@ fn control(s: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_is_reported_at_the_duration() {
+        assert_eq!(end_position(19.967, Some(20.0)), 20.0);
+        assert_eq!(end_position(20.1, Some(20.0)), 20.1);
+        assert_eq!(end_position(19.967, Some(f64::INFINITY)), 19.967); // MSE without a duration
+        assert_eq!(end_position(19.967, None), 19.967);
+    }
 
     #[test]
     fn disposable_is_non_reference_slices_only() {
