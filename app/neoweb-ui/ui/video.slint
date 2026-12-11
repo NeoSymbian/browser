@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// br2-video (UI6, WB7c): the controls over a full-screen video, 720 x 360 dp landscape. A tap shows them for 3 s
+// (while it plays; paused, they stay); a tap on the picture hides them again.
+import { Theme, Glyph } from "@neoui/kit.slint";
+
+component VideoButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> glyph: Theme.action-glyph;
+    in property <string> label;
+    callback clicked;
+    width: 44 * Theme.dp;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: t.pressed ? Theme.pressed : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    Glyph {
+        source: root.icon;
+        size: root.glyph;
+    }
+
+    t := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component VideoControls inherits Rectangle {
+    in property <string> title;
+    in property <string> domain;
+    in property <bool> playing;
+    in property <bool> muted;
+    in property <string> time;
+    in property <string> total;
+    // 0–1 of the duration; a live stream (no duration) has no seek bar
+    in property <float> played;
+    in property <float> buffered;
+    in property <bool> live;
+    in-out property <bool> shown: true;
+    // 0 play, 1 pause, 3 volume (mute or not), 4 exit full screen: neoweb-proto's MediaOp
+    callback act(int);
+    // thousandths of the duration
+    callback seek(int);
+
+    function poke() {
+        root.shown = true;
+        hide.restart();
+    }
+
+    hide := Timer {
+        interval: 3s;
+        running: root.shown && root.playing;
+        triggered => {
+            root.shown = false;
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            if root.shown {
+                root.shown = false;
+            } else {
+                root.poke();
+            }
+        }
+    }
+
+    if root.shown: Rectangle {
+        Rectangle {
+            y: 0;
+            height: 72 * Theme.dp;
+            background: @linear-gradient(180deg, #000000b3 0%, #00000000 100%);
+        }
+
+        Rectangle {
+            y: parent.height - self.height;
+            height: 96 * Theme.dp;
+            background: @linear-gradient(180deg, #00000000 0%, #000000cc 100%);
+        }
+
+        HorizontalLayout {
+            x: 20 * Theme.dp;
+            y: 14 * Theme.dp;
+            width: parent.width - 40 * Theme.dp;
+            height: 22 * Theme.dp;
+            spacing: 8 * Theme.dp;
+            Text {
+                horizontal-stretch: 1;
+                text: root.title;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.domain;
+                font-size: Theme.font-label;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+        }
+
+        VideoButton {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 64 * Theme.dp;
+            glyph: 32 * Theme.dp;
+            icon: root.playing ? @image-url("@neoui/icons/sys/pause.svg") : @image-url("@neoui/icons/sys/play.svg");
+            label: root.playing ? "Pause" : "Play";
+            clicked => {
+                root.act(root.playing ? 1 : 0);
+                root.poke();
+            }
+        }
+
+        HorizontalLayout {
+            x: 12 * Theme.dp;
+            y: parent.height - 8 * Theme.dp - self.height;
+            width: parent.width - 24 * Theme.dp;
+            height: 48 * Theme.dp;
+            spacing: 10 * Theme.dp;
+            alignment: stretch;
+            VerticalLayout {
+                alignment: center;
+                VideoButton {
+                    icon: root.playing ? @image-url("@neoui/icons/sys/pause.svg") : @image-url("@neoui/icons/sys/play.svg");
+                    label: root.playing ? "Pause" : "Play";
+                    clicked => {
+                        root.act(root.playing ? 1 : 0);
+                        root.poke();
+                    }
+                }
+            }
+
+            Text {
+                text: root.time;
+                font-size: Theme.font-label;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+
+            // the track, the buffered part, the played part (accent) and the knob; a drag shows where it will go
+            seek := Rectangle {
+                horizontal-stretch: 1;
+                property <float> finger: max(0, min(1, touch.mouse-x / self.width));
+                property <float> at: touch.pressed ? self.finger : root.played;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 4 * Theme.dp;
+                    border-radius: 2 * Theme.dp;
+                    background: #ffffff40;
+                }
+
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width * max(root.buffered, seek.at);
+                    height: 4 * Theme.dp;
+                    border-radius: 2 * Theme.dp;
+                    background: #ffffff70;
+                }
+
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width * seek.at;
+                    height: 4 * Theme.dp;
+                    border-radius: 2 * Theme.dp;
+                    background: Theme.accent;
+                }
+
+                if !root.live: Rectangle {
+                    x: parent.width * seek.at - self.width / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 16 * Theme.dp;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: Theme.text;
+                }
+
+                touch := TouchArea {
+                    enabled: !root.live;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.up {
+                            // `pressed` is already false here
+                            root.seek(round(seek.finger * 1000));
+                        }
+                        root.poke();
+                    }
+                }
+            }
+
+            Text {
+                text: root.total;
+                font-size: Theme.font-label;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                VideoButton {
+                    icon: root.muted ? @image-url("icons/muted.svg") : @image-url("@neoui/icons/sys/volume.svg");
+                    label: root.muted ? "Sound on" : "Mute";
+                    clicked => {
+                        root.act(3);
+                        root.poke();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                VideoButton {
+                    icon: @image-url("icons/exit-full.svg");
+                    glyph: 22 * Theme.dp;
+                    label: "Exit full screen";
+                    clicked => {
+                        root.act(4);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! kept in NEOWEB's private folder, shown in the library views, and the downloads' shade entries.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use e32::fs::{File, Fs, mode};
@@ -11,9 +12,10 @@ use neoweb_core::library::{
     self, Bookmarks, DownloadState as Done, Downloads, FileKind, History, HistoryRow as HRow,
     Settings,
 };
+use neoweb_core::start::Shortcuts;
 use neoweb_proto::{Command, DownloadOp, DownloadState, Event};
 use neoweb_ui::{BookmarkRow, BrowserApp, BrowserState, DownloadRow, HistoryRow};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, VecModel};
 
 /// NEOWEB's private folder (SID 0xE0007001).
 pub const DIR: &str = "C:\\Private\\e0007001\\";
@@ -26,7 +28,7 @@ pub fn now() -> i64 {
     utc + i64::from(offset)
 }
 
-fn load(name: &str) -> String {
+pub(crate) fn load(name: &str) -> String {
     let read = || -> Result<String, i32> {
         let fs = Fs::connect()?;
         let f = File::open(
@@ -42,7 +44,7 @@ fn load(name: &str) -> String {
     read().unwrap_or_default()
 }
 
-fn save(name: &str, text: &str) -> Result<(), i32> {
+pub(crate) fn save(name: &str, text: &str) -> Result<(), i32> {
     // a temporary file replaces the old one only once written: a full disk keeps the old library (review #12)
     let write = || -> Result<(), i32> {
         let fs = Fs::connect()?;
@@ -89,6 +91,10 @@ pub struct Library {
     pub history: History,
     pub downloads: Downloads,
     pub settings: Settings,
+    /// the start page's shortcuts (Edit, a page's Options)
+    pub shortcuts: Shortcuts,
+    /// the files last uploaded, newest first (br2-upload's Recent files): full Symbian paths
+    pub uploads: Vec<String>,
     /// engine download id -> the model's id
     ids: Vec<(u32, u32)>,
     /// the bookmark folder shown (None = the top level), the row long-pressed
@@ -96,7 +102,19 @@ pub struct Library {
     long: Option<usize>,
     /// last progress per download: (model id, bytes, ms) for the rate
     rates: Vec<(u32, u64, u64, u64)>,
-    dirty: [bool; 4],
+    /// bookmarks, history, downloads, settings, shortcuts, uploads
+    dirty: [bool; 6],
+    /// the views' rows on the UI, kept across `show`s (`crate::keep`: a tap survives a download's progress)
+    rows: Rows,
+}
+
+#[derive(Default)]
+struct Rows {
+    folders: Rc<VecModel<BookmarkRow>>,
+    bookmarks: Rc<VecModel<BookmarkRow>>,
+    history: Rc<VecModel<HistoryRow>>,
+    downloading: Rc<VecModel<DownloadRow>>,
+    downloaded: Rc<VecModel<DownloadRow>>,
 }
 
 impl Library {
@@ -106,13 +124,15 @@ impl Library {
             history: History::decode(&load("history.txt")),
             downloads: Downloads::decode(&load("downloads.txt")),
             settings: Settings::decode(&load("settings.txt")),
+            shortcuts: Shortcuts::decode(&load("shortcuts.txt")),
+            uploads: load("uploads.txt").lines().map(String::from).collect(),
             ..Library::default()
         }
     }
 
     /// Write what changed.
     pub fn save(&mut self) {
-        let [b, h, d, s] = core::mem::take(&mut self.dirty);
+        let [b, h, d, s, k, u] = core::mem::take(&mut self.dirty);
         if b {
             let _ = save("bookmarks.txt", &self.bookmarks.encode());
         }
@@ -125,6 +145,38 @@ impl Library {
         if s {
             let _ = save("settings.txt", &self.settings.encode());
         }
+        if k {
+            let _ = save("shortcuts.txt", &self.shortcuts.encode());
+        }
+        if u {
+            let _ = save("uploads.txt", &self.uploads.join("\n"));
+        }
+    }
+
+    /// The Options tile: add the page to the shortcuts, or take it off; the NOTE to show.
+    pub fn toggle_shortcut(&mut self, title: &str, url: &str) -> &'static str {
+        self.dirty[4] = true;
+        if self.shortcuts.has(url) {
+            self.shortcuts.remove_url(url);
+            "Shortcut removed"
+        } else if self.shortcuts.add(title, url) {
+            "Added to shortcuts"
+        } else {
+            "8 shortcuts: remove one first"
+        }
+    }
+
+    pub fn remove_shortcut(&mut self, i: usize) {
+        self.shortcuts.remove(i);
+        self.dirty[4] = true;
+    }
+
+    /// A file just uploaded: first in Recent files (8 kept).
+    pub fn uploaded(&mut self, path: &str) {
+        self.uploads.retain(|p| p != path);
+        self.uploads.insert(0, path.into());
+        self.uploads.truncate(8);
+        self.dirty[5] = true;
     }
 
     pub fn visited(&mut self, title: &str, url: &str) {
@@ -152,11 +204,21 @@ impl Library {
     }
 
     /// The commands for the engine that carry the settings (at start and after a restart).
-    pub fn engine_settings(&self) -> [Command; 2] {
+    pub fn engine_settings(&self) -> [Command; 3] {
         [
             Command::DesktopSite(self.settings.desktop_site),
             Command::Zoom(u32::from(self.settings.text_size)),
+            self.prefs(),
         ]
+    }
+
+    /// The JavaScript switch, the cookie rule (1.6, WB8e) and the JIT switch (1.9, WB9b) for the engine.
+    fn prefs(&self) -> Command {
+        Command::Prefs {
+            js: self.settings.javascript,
+            cookies: self.settings.cookies as u8,
+            jit: self.settings.jit,
+        }
     }
 
     /// Put the library into the UI (the shown view's rows, the settings).
@@ -191,8 +253,8 @@ impl Library {
                 .and_then(|f| self.bookmarks.folder(f))
                 .map_or("".into(), |f| f.name.as_str().into()),
         );
-        s.set_bookmark_folders(crate::model(folders));
-        s.set_bookmarks(crate::model(marks));
+        s.set_bookmark_folders(crate::keep(&self.rows.folders, folders));
+        s.set_bookmarks(crate::keep(&self.rows.bookmarks, marks));
         let rows: Vec<HistoryRow> = self
             .history
             .rows(now(), &query)
@@ -218,7 +280,7 @@ impl Library {
                 }
             })
             .collect();
-        s.set_history_rows(crate::model(rows));
+        s.set_history_rows(crate::keep(&self.rows.history, rows));
         let (going, done) = self.downloads.sections();
         let dl = |d: &library::Download| DownloadRow {
             name: d.name.as_str().into(),
@@ -236,14 +298,22 @@ impl Library {
             },
             progress: d.fraction(),
         };
-        s.set_downloading(crate::model(going.into_iter().map(dl).collect()));
-        s.set_downloaded(crate::model(done.into_iter().map(dl).collect()));
+        s.set_downloading(crate::keep(
+            &self.rows.downloading,
+            going.into_iter().map(dl).collect(),
+        ));
+        s.set_downloaded(crate::keep(
+            &self.rows.downloaded,
+            done.into_iter().map(dl).collect(),
+        ));
         let st = &self.settings;
         s.set_settings_engine(st.engine as i32);
         s.set_settings_text_size(i32::from(st.text_size));
         s.set_settings_cookies(st.cookies as i32);
         s.set_settings_desktop(st.desktop_site);
         s.set_settings_js(st.javascript);
+        s.set_settings_jit(st.jit);
+        s.set_settings_bg_media(st.background_media);
         s.set_settings_unsafe(st.allow_unsafe_certs);
     }
 
@@ -401,16 +471,26 @@ impl Library {
                 self.settings.desktop_site = i != 0;
                 out.push(Command::DesktopSite(i != 0));
             }
-            // shortcut: Servo 0.8 has no switch for script; the setting is kept for when it does
-            "set-js" => self.settings.javascript = i != 0,
-            // shortcut: kept for WB6's cookie policy (Servo 0.8 takes no third-party rule)
+            // the engine applies JavaScript from the next load, the cookie rule at once (the servo fork's prefs)
+            "set-js" => {
+                self.settings.javascript = i != 0;
+                out.push(self.prefs());
+            }
+            // the engine keeps it for its next start
+            "set-jit" => {
+                self.settings.jit = i != 0;
+                out.push(self.prefs());
+            }
             "set-cookies" => {
                 self.settings.cookies = if i == 0 {
                     library::Cookies::AllowAll
                 } else {
                     library::Cookies::BlockThirdParty
-                }
+                };
+                out.push(self.prefs());
             }
+            // NEOWEB pauses a tab it leaves unless this is on (closing always stops: the servo fork)
+            "set-bg-media" => self.settings.background_media = i != 0,
             // B10: read by WB6's certificate errors
             "set-unsafe" => self.settings.allow_unsafe_certs = i != 0,
             _ => return Then::Nothing,
@@ -581,18 +661,13 @@ fn bare(url: &str) -> &str {
 
 /// A library row: title (or address), detail, a letter badge coloured by the site.
 fn row(title: &str, url: &str, detail: &str) -> BookmarkRow {
-    let domain = library::domain(url);
     BookmarkRow {
         title: if title.is_empty() { bare(url) } else { title }.into(),
         detail: detail.into(),
-        letter: String::from(
-            domain
-                .chars()
-                .next()
-                .map_or('·', |c| c.to_ascii_uppercase()),
-        )
-        .as_str()
-        .into(),
-        color: slint::Color::from_argb_encoded(crate::badge(&domain)),
+        letter: neoweb_core::site_letter(url)
+            .unwrap_or("·".into())
+            .as_str()
+            .into(),
+        color: slint::Color::from_argb_encoded(crate::badge(&neoweb_core::site(url))),
     }
 }

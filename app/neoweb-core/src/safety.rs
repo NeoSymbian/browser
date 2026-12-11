@@ -260,6 +260,14 @@ pub fn net_cause(reason: &str) -> NetCause {
             "Too many redirects",
             "TOO_MANY_REDIRECTS",
         )
+    } else if r.contains("connect") {
+        // Servo keeps hyper's cause after "client error (Connect)": "tcp connect error: …"
+        c(
+            UNREACHABLE,
+            "the connection to it failed",
+            "Connection failed",
+            "CONNECTION_FAILED",
+        )
     } else {
         c(
             UNREACHABLE,
@@ -333,6 +341,23 @@ mod tests {
         );
         assert_eq!(net_cause("TooManyRedirects").code, "TOO_MANY_REDIRECTS");
         assert_eq!(net_cause("something else").code, "FAILED");
+        // Servo's HttpError with hyper's source chain (shared/net from_hyper_error)
+        let dns = "client error (Connect): HttpError(ConnectError(\"dns error\", Custom { kind: \
+                   Uncategorized, error: \"failed to lookup address information\" }))";
+        assert_eq!(net_cause(dns).code, "NAME_NOT_RESOLVED");
+        let tcp = "client error (Connect): HttpError(ConnectError(\"tcp connect error\", Os { \
+                   code: 61, kind: ConnectionRefused, message: \"Connection refused\" }))";
+        assert_eq!(net_cause(tcp).code, "CONNECTION_REFUSED");
+        let slow = "client error (Connect): HttpError(ConnectError(\"tcp connect error\", Os { \
+                    code: 60, kind: TimedOut, message: \"Operation timed out\" }))";
+        assert_eq!(net_cause(slow).code, "TIMED_OUT");
+        let other = "client error (Connect): HttpError(ConnectError(\"tcp connect error\", Os { \
+                     code: 5, kind: Other, message: \"I/O error\" }))";
+        assert_eq!(net_cause(other).code, "CONNECTION_FAILED");
+        assert_eq!(
+            net_cause("client error (Connect)").code,
+            "CONNECTION_FAILED"
+        );
         let cert = CertSummary {
             issued_to: "*.badssl.com".into(),
             valid_until: "2015-04-12".into(),

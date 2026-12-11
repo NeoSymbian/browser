@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // UI3 (docs browser/ui-screens.md, WB5a): forms with the keyboard up, the script prompt, a <select>, the upload choice and
 // Save password; boards br2-form, br2-js-prompt, br2-upload, br2-login-save (br2-js-alert is the shell's QUERY).
-// The select sheet has no board; its snapshot is br2x-select.
+// The select sheet has no board; its snapshot is br2x-select, and the history list's (a hold of ←, WB9c)
+// br2x-history-list.
 mod common;
 use common::{DP, GESTURES};
 use neoweb_ui::{RecentFile, SelectRow};
@@ -86,18 +87,21 @@ fn ui3_boards() {
         [("upload".to_string(), 1), ("upload".to_string(), 12)]
     );
 
-    // br2-login-save: Save is off (B11); Not now answers 1
+    // br2-login-save: Save is on (B11, WB9) and answers 2; Not now answers 1
     page(&s, 2, "github.com");
     st.set_sheet_site("github.com".into());
     st.set_sheet_text("ava@example.org".into());
+    st.set_login_can_save(true);
     s.ui.invoke_show_sheet(4);
     s.settle();
     s.shoot_at("br2-login-save", GESTURES);
     s.take_acts();
-    s.tap(308.0, 679.0 - 12.0 - 4.0 - 20.0); // Save: disabled
-    assert!(s.take_acts().is_empty());
     s.tap(180.0, 80.0); // outside = Not now
     assert_eq!(s.take_acts(), [("login".to_string(), 1)]);
+    s.ui.invoke_show_sheet(4);
+    s.settle();
+    s.tap(308.0, 679.0 - 12.0 - 4.0 - 20.0); // Save
+    assert_eq!(s.take_acts(), [("login".to_string(), 2)]);
 
     // a <select> with a group and a disabled option; a tap picks and closes
     let row = |label: &str, group: bool, disabled: bool, selected: bool| SelectRow {
@@ -119,6 +123,31 @@ fn ui3_boards() {
     s.shoot_at("br2x-select", GESTURES);
     s.take_acts();
     s.tap(180.0, 679.0 - 12.0 - 56.0 - 28.0); // Pixel 3a XL (above the disabled N8)
+    assert_eq!(s.take_acts(), [("select".to_string(), 2)]);
+    assert!(!s.ui.get_sheet_open());
+
+    // WB9c: a hold of ← asks for the tab's history list (a tap is still Back); it shows in the select sheet, newest
+    // first with the page shown marked, and a row's tap goes there
+    page(&s, 2, "en.wikipedia.org");
+    s.settle();
+    s.take_acts();
+    s.long_press(36.0, 679.0 - 24.0);
+    assert_eq!(s.take_acts(), [("history-list".to_string(), 0)]);
+    s.tap(36.0, 679.0 - 24.0);
+    assert_eq!(s.take_acts(), [("back".to_string(), 0)]);
+    let rows = vec![
+        row("Nokia N8 - Wikipedia", false, false, false),
+        row("Symbian - Wikipedia", false, false, true),
+        row("Search results", false, false, false),
+        row("en.wikipedia.org/wiki/Main_Page", false, false, false),
+    ];
+    st.set_select_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    st.set_select_multiple(false);
+    s.ui.invoke_show_sheet(2);
+    s.settle();
+    s.shoot_at("br2x-history-list", GESTURES);
+    s.take_acts();
+    s.tap(180.0, 679.0 - 12.0 - 56.0 - 28.0); // Search results
     assert_eq!(s.take_acts(), [("select".to_string(), 2)]);
     assert!(!s.ui.get_sheet_open());
 }

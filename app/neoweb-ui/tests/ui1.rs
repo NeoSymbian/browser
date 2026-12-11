@@ -4,7 +4,7 @@
 mod common;
 use common::{GESTURES, at};
 use neoweb_ui::Suggest;
-use slint::{ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::rc::Rc;
 
 fn wiki(s: &common::Shot) {
@@ -45,7 +45,8 @@ fn ui1_boards() {
             url: "".into(),
         },
     ];
-    st.set_suggestions(ModelRc::from(Rc::new(VecModel::from(rows))));
+    let kept = Rc::new(VecModel::from(rows.clone()));
+    st.set_suggestions(ModelRc::from(kept.clone()));
     st.set_edit_text("https://en.wikipedia.org/wiki/Symbian".into());
     st.set_editing(true);
     s.shoot_at("br2-address", GESTURES);
@@ -59,6 +60,24 @@ fn ui1_boards() {
             ("cancel-edit".to_string(), 0)
         ]
     );
+    // NEOWEB sets the rows after every touch: with the same kept model (its `keep`) the pressed row survives
+    s.tap_with(180.0, 48.0 + 72.0 + 36.0, || {
+        st.set_suggestions(ModelRc::from(kept.clone()));
+        kept.set_row_data(1, rows[1].clone());
+    });
+    assert_eq!(s.take_acts(), [("suggestion".to_string(), 1)]);
+    // the clipboard holds text: Paste and go first (NEOWEB counts the rows after it one on)
+    let mut pasted = vec![Suggest {
+        kind: 3,
+        title: "".into(),
+        url: "https://slint.dev/docs".into(),
+    }];
+    pasted.extend(rows.iter().cloned());
+    st.set_suggestions(ModelRc::from(Rc::new(VecModel::from(pasted))));
+    s.shoot_at("br2-address-paste", GESTURES);
+    s.take_acts();
+    s.tap(180.0, 48.0 + 36.0);
+    assert_eq!(s.take_acts(), [("suggestion".to_string(), 0)]);
     st.set_editing(false);
 
     // br2-loading: ✕ in place of ⟳, the progress line

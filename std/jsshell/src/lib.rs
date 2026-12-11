@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! JSSHELL.EXE (docs browser/wb3-js.md, WB3): SpiderMonkey 153 (interpreter only, no Intl) through the mozjs crate on
-//! NeoSymbian. `jsshell` runs the built-in suite (tests/*.js: language, async, GC stress; 4 runtimes on 4 threads;
+//! JSSHELL.EXE (docs browser/wb3-js.md, WB3): SpiderMonkey 153 (no Intl) through the mozjs crate on NeoSymbian; with
+//! the feature `jit` (WB8d) the Baseline Interpreter and Baseline JIT run, Ion stays off. `jsshell [--nojit]` runs the
+//! built-in suite (tests/*.js: language, async, GC stress; 4 runtimes on 4 threads;
 //! a clean out-of-memory on the GC heap and on the native heap) and prints `js <name> ... ok|FAILED`;
 //! `jsshell FILE.js...` runs scripts; `jsshell -e CODE` one expression.
 
@@ -291,9 +292,38 @@ fn oom(parent: ParentRuntime, max_bytes: u32, script: &'static str) -> Result<St
         .unwrap_or_else(|_| Err("panicked".into()))
 }
 
-fn suite(engine: &JSEngine) -> i32 {
+/// WB8d: the JIT tiers are process-wide options, set on the first runtime before any script runs. `--nojit` turns the
+/// Baseline Interpreter, the Baseline JIT and native regexps off, for timings against the interpreter in one EXE.
+fn jit_options(cx: &mut JSContext, nojit: bool) {
+    use mozjs::jsapi::JSJitCompilerOption::*;
+    if nojit {
+        for opt in [
+            JSJITCOMPILER_BASELINE_INTERPRETER_ENABLE,
+            JSJITCOMPILER_BASELINE_ENABLE,
+            JSJITCOMPILER_ION_ENABLE,
+            JSJITCOMPILER_NATIVE_REGEXP_ENABLE,
+        ] {
+            unsafe { JS_SetGlobalJitCompilerOption(cx, opt, 0) };
+        }
+    }
+    let get = |cx: &mut JSContext, opt| {
+        let mut v = 0;
+        unsafe { JS_GetGlobalJitCompilerOption(cx, opt, &mut v) };
+        v
+    };
+    println!(
+        "js jit: blinterp {} baseline {} ion {} regexp {}",
+        get(cx, JSJITCOMPILER_BASELINE_INTERPRETER_ENABLE),
+        get(cx, JSJITCOMPILER_BASELINE_ENABLE),
+        get(cx, JSJITCOMPILER_ION_ENABLE),
+        get(cx, JSJITCOMPILER_NATIVE_REGEXP_ENABLE)
+    );
+}
+
+fn suite(engine: &JSEngine, nojit: bool) -> i32 {
     let (mut ok, mut failed) = (0, 0);
     let mut rt = new_runtime(Some(engine), None);
+    jit_options(rt.cx(), nojit);
     for (name, src) in LANGUAGE {
         let check = (*name == "async").then_some("asyncDone");
         report(
@@ -368,9 +398,13 @@ fn main() -> i32 {
             return 1;
         }
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let nojit = args.first().is_some_and(|a| a == "--nojit");
+    if nojit {
+        args.remove(0);
+    }
     match args.first().map(String::as_str) {
-        None => suite(&engine),
+        None => suite(&engine, nojit),
         Some("-e") => {
             let mut rt = new_runtime(Some(&engine), None);
             let code = args[1..].join(" ");

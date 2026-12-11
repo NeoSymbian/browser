@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# NEOWEBE's files on Z: (build's rust/data.txt: copy this file there, and fonts/ + pages/ to rust/neoweb/)
+# NEOWEBE's files on Z: (build's rust/data.txt: copy this file there, and certs/ + fonts/ + icu/ + pages/ to rust/neoweb/)
+# SpiderMonkey's ICU data, cut to en/hy/ru (WB8a: the mozjs fork's etc/neosymbian-icu-data.sh; Unicode licence in icu/)
+Resource\NeoWeb\icudt78l.dat=neoweb/icu/icudt78l.dat
+Resource\NeoWeb\Certs\roots.pem=neoweb/certs/roots.pem
 Resource\NeoWeb\Fonts\DejaVuSans-Bold.ttf=neoweb/fonts/DejaVuSans-Bold.ttf
 Resource\NeoWeb\Fonts\DejaVuSans-BoldOblique.ttf=neoweb/fonts/DejaVuSans-BoldOblique.ttf
 Resource\NeoWeb\Fonts\DejaVuSans-Oblique.ttf=neoweb/fonts/DejaVuSans-Oblique.ttf
@@ -26,3 +29,11 @@ Resource\NeoWeb\Pages\t-scripts.html=neoweb/pages/t-scripts.html
 Resource\NeoWeb\Pages\t-fonts.html=neoweb/pages/t-fonts.html
 Resource\NeoWeb\Pages\t-flex.html=neoweb/pages/t-flex.html
 Resource\NeoWeb\Pages\t-table.html=neoweb/pages/t-table.html
+Resource\NeoWeb\Pages\media.js=neoweb/pages/media.js
+Resource\NeoWeb\Pages\video-mp4.html=neoweb/pages/video-mp4.html
+Resource\NeoWeb\Pages\video-webm.html=neoweb/pages/video-webm.html
+Resource\NeoWeb\Pages\mse.html=neoweb/pages/mse.html
+Resource\NeoWeb\Pages\fullscreen.html=neoweb/pages/fullscreen.html
+Resource\NeoWeb\Pages\clip.mp4=neoweb/pages/clip.mp4
+Resource\NeoWeb\Pages\clip.webm=neoweb/pages/clip.webm
+Resource\NeoWeb\Pages\clip-frag.js=neoweb/pages/clip-frag.js

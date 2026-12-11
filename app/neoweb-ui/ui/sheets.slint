@@ -400,11 +400,13 @@ export component UploadSheet inherits Sheet {
     }
 }
 
-// br2-login-save (B11): Save stays off until there is a secure store; Never · Not now answer.
+// br2-login-save (B11): Save only with the store enabled (`can-save`, NEOWEBE's passwords::PASSWORDS_ENABLED);
+// Never · Not now · Save answer.
 export component LoginSheet inherits Sheet {
     in property <string> site;
     in property <string> user;
-    callback answered(int); // 0 Never, 1 Not now
+    in property <bool> can-save;
+    callback answered(int); // 0 Never, 1 Not now, 2 Save
     dismissed => {
         root.answered(1);
     }
@@ -504,7 +506,7 @@ export component LoginSheet inherits Sheet {
         x: 20 * Theme.dp;
         width: parent.width - 40 * Theme.dp;
         height: 26 * Theme.dp;
-        text: "Kept on this phone only (C:\\private\\<NEOWEB SID>\\).";
+        text: "Kept on this phone only (C:\\private\\e0007008\\).";
         color: Theme.text-dim;
         font-size: 13 * Theme.dp;
         vertical-alignment: bottom;
@@ -529,10 +531,14 @@ export component LoginSheet inherits Sheet {
             }
         }
 
-        // B11: no secure store yet
+        // B11: on since WB9 (plain text in the engine's cage, encryption later)
         Pill {
             text: "Save";
-            enabled: false;
+            enabled: root.can-save;
+            clicked => {
+                root.open = false;
+                root.answered(2);
+            }
         }
     }
 }
@@ -558,8 +564,10 @@ component Tile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> on;
+    in property <bool> enabled: true;
     callback clicked;
     height: 74 * Theme.dp;
+    opacity: root.enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: label;
     Rectangle {
@@ -591,6 +599,7 @@ component Tile inherits Rectangle {
     }
 
     t := TouchArea {
+        enabled: root.enabled;
         clicked => {
             root.clicked();
         }
@@ -599,9 +608,9 @@ component Tile inherits Rectangle {
 
 // 4 columns, 74 dp tiles, 10 dp between rows; `first` numbers the tiles for `chosen`.
 component Tiles inherits Rectangle {
-    in property <[{icon: image, label: string}]> tiles;
-    in property <int> first;
-    in property <bool> desktop-site;
+    // `id` is what `chosen` sends; `page`: the tile needs a page (dimmed on the start page); `on`: tinted
+    in property <[{icon: image, label: string, id: int, page: bool, on: bool}]> tiles;
+    in property <bool> has-page: true;
     callback chosen(int);
     property <length> cell: (self.width - 24 * Theme.dp) / 4;
     height: Math.ceil(self.tiles.length / 4) * 84 * Theme.dp - 10 * Theme.dp;
@@ -611,17 +620,20 @@ component Tiles inherits Rectangle {
         width: root.cell;
         icon: t.icon;
         label: t.label;
-        on: root.first + i == 4 && root.desktop-site;
+        on: t.on;
+        enabled: root.has-page || !t.page;
         clicked => {
-            root.chosen(root.first + i);
+            root.chosen(t.id);
         }
     }
 }
 
 // br2-menu: the Options panel. `chosen(i)`: 0 New tab, 1 Find in page, 2 Share, 3 Copy link, 4 Desktop site,
-// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings. A tile closes the panel.
+// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings, 9 Shortcut (add or remove the page). A tile closes the panel.
 export component OptionsSheet inherits Sheet {
     in property <bool> desktop-site;
+    in property <bool> has-page: true;
+    in property <bool> is-shortcut;
     callback chosen(int);
     // the kit's handle takes 6 dp more than the board's; this first label gives them back
     Section {
@@ -630,14 +642,14 @@ export component OptionsSheet inherits Sheet {
     }
 
     Tiles {
-        first: 0;
-        desktop-site: root.desktop-site;
+        has-page: root.has-page;
         tiles: [
-            { icon: @image-url("@neoui/icons/sys/add.svg"), label: "New tab" },
-            { icon: @image-url("@neoui/icons/sys/search.svg"), label: "Find in page" },
-            { icon: @image-url("@neoui/icons/sys/share.svg"), label: "Share" },
-            { icon: @image-url("icons/link.svg"), label: "Copy link" },
-            { icon: @image-url("icons/desktop.svg"), label: "Desktop site" },
+            { icon: @image-url("@neoui/icons/sys/add.svg"), label: "New tab", id: 0 },
+            { icon: @image-url("@neoui/icons/sys/search.svg"), label: "Find in page", id: 1, page: true },
+            { icon: @image-url("@neoui/icons/sys/share.svg"), label: "Share", id: 2, page: true },
+            { icon: @image-url("icons/link.svg"), label: "Copy link", id: 3, page: true },
+            { icon: @image-url("icons/desktop.svg"), label: "Desktop site", id: 4, on: root.desktop-site },
+            { icon: @image-url("@neoui/icons/sys/apps.svg"), label: "Shortcut", id: 9, page: true, on: root.is-shortcut },
         ];
         chosen(i) => {
             root.open = false;
@@ -650,12 +662,11 @@ export component OptionsSheet inherits Sheet {
     }
 
     Tiles {
-        first: 5;
         tiles: [
-            { icon: @image-url("@neoui/icons/sys/star.svg"), label: "Bookmarks" },
-            { icon: @image-url("@neoui/icons/sys/recents.svg"), label: "History" },
-            { icon: @image-url("icons/download.svg"), label: "Downloads" },
-            { icon: @image-url("@neoui/icons/sys/options.svg"), label: "Settings" },
+            { icon: @image-url("@neoui/icons/sys/star.svg"), label: "Bookmarks", id: 5 },
+            { icon: @image-url("@neoui/icons/sys/recents.svg"), label: "History", id: 6 },
+            { icon: @image-url("icons/download.svg"), label: "Downloads", id: 7 },
+            { icon: @image-url("@neoui/icons/sys/options.svg"), label: "Settings", id: 8 },
         ];
         chosen(i) => {
             root.open = false;
@@ -927,7 +938,7 @@ export component SiteInfoSheet inherits Sheet {
         icon: root.secure ? @image-url("@neoui/icons/sys/lock.svg") : @image-url("@neoui/icons/sys/info.svg");
         tint: root.secure ? Theme.ok : #ff6b6f;
         title: root.secure ? "Connection is secure" : "Connection is not secure";
-        detail: !root.secure ? "What you send to this site could be seen by others." : !root.checked ? "Checking…" : root.error != "" ? root.error : "What you send and receive is encrypted (" + root.tls + ").";
+        detail: !root.secure ? (root.error != "" ? root.error : "What you send to this site could be seen by others.") : !root.checked ? "Checking…" : root.error != "" ? root.error : "What you send and receive is encrypted (" + root.tls + ").";
     }
     if root.secure: InfoRow {
         line: true;

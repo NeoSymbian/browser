@@ -22,24 +22,32 @@ use e32::sys::TPtr8;
 use engine::{Connection, Update};
 use neoapp::{App, AppEvent, Page, Query};
 use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
+use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
 use neoweb_core::input::{self, Suggestion};
 use neoweb_core::tabs::{Change, Tabs};
-use neoweb_core::{Header, LiveTab, START, Security, count_label, safety, start};
+use neoweb_core::{
+    Header, LiveTab, START, Security, count_label, media, safety, site, site_letter, start,
+};
 use neoweb_proto::{
-    Command, DialogKind, Event, PageErrorKind, PressKind, SelectItem, SelectOp, TouchKind,
+    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME, SelectItem,
+    SelectOp, TouchKind,
 };
 use neoweb_ui::{
-    BrowserApp, BrowserState, KeyboardFocus, Kit, SelectRow, ShortcutTile, Spot, Suggest, TabCard,
-    Theme,
+    BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
+    Suggest, TabCard, Theme,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Model as _, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 e32::main!(main);
 
 /// The pages other apps open NEOWEB on (the shell's `OPEN`): the Downloads view (a download's shade entry) and a
-/// Wi-Fi login page (neoui wifi.rs, UI5; the argument is `<url>\n<network name>`).
+/// Wi-Fi login page (neoui wifi.rs, UI5; the argument is `<url>\n<network name>`), and the browser's Settings (Settings →
+/// Apps → Browser → Open app settings, neoui apps.rs; WB8e).
 const PAGE_DOWNLOADS: u16 = 3;
+const PAGE_SETTINGS: u16 = 4;
 const PAGE_PORTAL: u16 = 5;
 
 fn main() -> i32 {
@@ -70,6 +78,8 @@ enum Control {
     /// a library prompt (new or renamed folder, renamed bookmark), or a bookmark's Move choice (UI4)
     Rename(library::Rename),
     Move(usize),
+    /// the tab's history list (WB9c): each row's steps from the shown page
+    Go(Vec<i32>),
 }
 
 /// A finger held still on the page: a long-press after [`PRESS_MS`] (WB5c).
@@ -82,6 +92,13 @@ struct Press {
 }
 
 const PRESS_MS: u64 = 500;
+/// WB9b: how long the page's surface rows hold still before the engine gets them (Slint's animations over the page,
+/// the header's 150 ms and the sheets', are done by then).
+const SETTLE_MS: u64 = 300;
+/// The NOTE of a page made again after its eviction, and its "Why?" (ui.md, br2-evicted; QUERY ≤ 160 B).
+const EVICTED: &str = "Page reloaded to save memory";
+const WHY: &str = "Up to 6 pages stay loaded, so the phone keeps memory free. An older page is unloaded and loads \
+                   again when you open it: what you typed in it is lost.";
 
 /// The opened pages (UI2), the shown tab's page, the pages visited (title, address; oldest first), the chrome.
 #[derive(Default)]
@@ -95,7 +112,27 @@ struct Model {
     visited: Vec<(String, String)>,
     editing: bool,
     suggestions: Vec<Suggestion>,
+    /// the suggestion and recently-visited rows on the UI, kept across `show`s (`keep`)
+    suggest_rows: Rc<VecModel<Suggest>>,
+    recent_rows: Rc<VecModel<SharedString>>,
+    shortcut_rows: Rc<VecModel<ShortcutTile>>,
+    /// the clipboard's text when the address bar opened: Paste and go, the first suggestion
+    clip: Option<String>,
+    /// WB7c's direct path: the engine holds NEOWEB's surface and draws the playing video into it
+    surface: bool,
     fingers: Fingers,
+    /// B02 (WB9b): the chrome hides while reading, driven by the page drags of `page_drag` (finger, its last surface y)
+    chrome: ChromeScroll,
+    page_drag: Option<(u8, i32)>,
+    /// WB9b's drag log: the moves given to the engine since the last press, and its surface y
+    drag_log: (u32, i32),
+    /// when the direct path's rows are next sampled for the log (ms)
+    sample_at: u64,
+    /// WB9b: the surface rows (top, count) the engine composites the page into; the rows wanted and since when (ms);
+    /// the engine can't (KErrNotSupported: its GL-drawing switch)
+    page_rows: Option<(i32, i32)>,
+    page_want: Option<((i32, i32), u64)>,
+    page_refused: bool,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -104,8 +141,9 @@ struct Model {
     control: Control,
     query: Option<u32>,
     picking: Option<u32>,
-    /// the site a Save password offer names
+    /// the site a Save password offer names, and the engine's id for it (answered once, 1.6)
     offer_site: String,
+    offer_id: Option<u32>,
     /// uploads picked (each in its own folder: two files of one name stay apart)
     picks: u32,
     /// sites the user said Never to (Save password)
@@ -125,7 +163,6 @@ struct Model {
     finding: bool,
     /// the next copied text is a search (the selection bar's Search), not for the clipboard
     search_copy: bool,
-    desktop: bool,
     /// bookmarks, history, downloads, settings (UI4)
     lib: library::Library,
     /// the shell's QUERY is "Clear browsing data?"
@@ -136,6 +173,8 @@ struct Model {
     unsafe_hosts: Vec<String>,
     /// Settings' measure and clear of the browser's data (D4)
     owner: owner::Owner,
+    /// the volume the video's sound-on button gives back (br2-video; 0 = never muted here)
+    unmute: u8,
 }
 
 impl Model {
@@ -167,13 +206,35 @@ impl Model {
     /// Change the tabs with `f`: keep the shown page's thumbnail, free evicted or closed pages, show the new
     /// current tab (its page made again with its address when it has none).
     fn switch(&mut self, ui: &BrowserApp, f: impl FnOnce(&mut Tabs) -> Option<Change>) {
-        if let (Some(cur), Some(img)) = (self.tabs.current, self.frame.take()) {
-            self.thumbs.retain(|(t, _)| *t != cur);
-            self.thumbs.push((cur, thumb(&img)));
-        }
+        self.keep_thumb();
+        let old = self.tabs.current;
         match f(&mut self.tabs) {
-            Some(c) => self.apply_change(ui, c),
+            Some(c) => {
+                // the engine still shows the old tab: pause it when it closes, or when it is left and background
+                // play is off (the servo fork stops a closed page's players too)
+                let closing = old.is_some_and(|o| c.free.contains(&o));
+                let leaving = old.is_some() && c.show.as_ref().map(|(t, _)| *t) != old;
+                if self.showing_web && (closing || leaving && !self.lib.settings.background_media) {
+                    self.out.push(Command::MediaOp {
+                        op: MediaOp::Pause,
+                        value: 0,
+                    });
+                }
+                self.apply_change(ui, c)
+            }
             None => self.note = Some("30 pages are open: close one first"),
+        }
+    }
+
+    /// The shown tab's last frame becomes its thumbnail. None while the engine draws the page into the surface: the
+    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10).
+    fn keep_thumb(&mut self) {
+        let Some(cur) = self.tabs.current else { return };
+        self.thumbs.retain(|(t, _)| *t != cur);
+        if let Some(img) = self.frame.take()
+            && self.page_rows.is_none()
+        {
+            self.thumbs.push((cur, thumb(&img)));
         }
     }
 
@@ -192,12 +253,9 @@ impl Model {
             return;
         };
         let t = self.tabs.get(tab).cloned().unwrap_or_default();
-        self.live = LiveTab {
-            url: t.url.clone(),
-            title: t.title.clone(),
-            ..LiveTab::default()
-        };
+        self.live = LiveTab::of(&t.url, &t.title);
         self.showing_web = !t.url.is_empty() && t.url != START;
+        self.chrome.show(0.0);
         self.selection.clear();
         self.finding = false;
         self.end_edit(ui);
@@ -206,7 +264,7 @@ impl Model {
         match reload {
             Some(url) if self.showing_web => {
                 if self.thumbs.iter().any(|(id, _)| *id == tab) {
-                    self.note = Some("Page reloaded to save memory");
+                    self.note = Some(EVICTED);
                 }
                 self.out.push(Command::Open { tab, url });
             }
@@ -253,6 +311,19 @@ impl Model {
             }
             "new-tab" => self.switch(ui, |t| t.open(START)),
             "tabs-options" | "options" => ui.invoke_show_sheet(6),
+            // read the clipboard for Paste and go, then the address bar opens (act)
+            "address" | "search" => {
+                self.clip = (app.clipboard_kind() == ipc::CLIP_TEXT)
+                    .then(|| app.clipboard())
+                    .flatten()
+                    .and_then(|t| {
+                        t.lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(String::from)
+                    });
+                return false;
+            }
             // br2-offline: Settings › Wi-Fi, a screen of the shell
             "check-wifi" => {
                 if let Err(e) = app.open("settings", 0, "wifi") {
@@ -260,7 +331,7 @@ impl Model {
                 }
             }
             // br2-siteinfo: the sheet at once, its rows when the engine answers
-            "site-info" if self.showing_web && self.live.error.is_none() => {
+            "site-info" if self.showing_web => {
                 s.set_site_title(self.live.title.as_str().into());
                 let initial = Header::of(&self.live.url)
                     .domain
@@ -274,10 +345,18 @@ impl Model {
                         .as_str()
                         .into(),
                 );
-                s.set_site_checked(false);
                 s.set_site_cookies("".into());
                 ui.invoke_show_sheet(7);
-                self.out.push(Command::SiteInfo);
+                // an error page has no connection to ask about: the sheet says why instead
+                if self.live.error.is_some() {
+                    let why = alloc::format!("{} ({})", s.get_error_title(), s.get_error_code());
+                    s.set_site_error(why.as_str().into());
+                    s.set_site_checked(true);
+                } else {
+                    s.set_site_error("".into());
+                    s.set_site_checked(false);
+                    self.out.push(Command::SiteInfo);
+                }
             }
             "site-clear" => {
                 ui.invoke_show_sheet(0);
@@ -295,12 +374,14 @@ impl Model {
                 }
                 2 if self.showing_web => self.share(app, &self.live.url.clone()),
                 3 if self.showing_web => self.copy_link(app, &self.live.url.clone()),
+                9 if self.showing_web => {
+                    let (title, url) = (self.live.title.clone(), self.live.url.clone());
+                    self.note = Some(self.lib.toggle_shortcut(&title, &url));
+                }
+                // the same setting as Settings' switch: saved, the Settings row follows
                 4 => {
-                    self.desktop = !self.desktop;
-                    self.out.push(Command::DesktopSite(self.desktop));
-                    if self.showing_web {
-                        self.out.push(Command::Reload);
-                    }
+                    let on = !self.lib.settings.desktop_site;
+                    return self.act2(app, ui, "set-desktop", i32::from(on));
                 }
                 5..=8 => {
                     ui.invoke_show_library(i - 4);
@@ -327,6 +408,14 @@ impl Model {
                 let mut out = Vec::new();
                 let then = self.lib.act(app, ui, a, i, &mut out);
                 self.out.extend(out);
+                // the engine applies these from the next load: the shown page loads again
+                if matches!(a, "set-desktop" | "set-js") {
+                    if self.showing_web {
+                        self.out.push(Command::Reload);
+                    }
+                    // the Options tile changes it too: the Settings row follows
+                    self.lib.show(ui);
+                }
                 match then {
                     library::Then::Nothing => {}
                     library::Then::Go(url) => {
@@ -446,24 +535,20 @@ impl Model {
                 } else {
                     domain.as_str()
                 };
-                let thumb = match (current, &self.frame) {
-                    (true, Some(f)) => thumb(f),
-                    _ => self
-                        .thumbs
+                // the current tab's own frame only: a thumbnail kept from before is of a page it has left
+                let thumb = if current {
+                    self.frame.as_ref().map(thumb).unwrap_or_default()
+                } else {
+                    self.thumbs
                         .iter()
                         .find(|(id, _)| *id == t.id)
                         .map(|(_, i)| i.clone())
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
                 };
                 TabCard {
                     title: title.into(),
-                    letter: SharedString::from(String::from(
-                        domain
-                            .chars()
-                            .next()
-                            .map_or('+', |c| c.to_ascii_uppercase()),
-                    )),
-                    color: slint::Color::from_argb_encoded(badge(&domain)),
+                    letter: site_letter(&t.url).unwrap_or("+".into()).as_str().into(),
+                    color: slint::Color::from_argb_encoded(badge(&site(&t.url))),
                     thumb,
                     current,
                 }
@@ -510,10 +595,13 @@ impl Model {
         let s = ui.global::<BrowserState>();
         match action {
             "shortcut" => {
-                if let Some(t) = start::SHORTCUTS.get(i as usize) {
-                    return self.go(ui, t.url.into());
+                if let Some(t) = self.lib.shortcuts.0.get(i as usize) {
+                    return self.go(ui, t.url.clone());
                 }
             }
+            "shortcut-remove" => self.lib.remove_shortcut(i as usize),
+            "edit-shortcuts" => s.set_shortcuts_editing(!s.get_shortcuts_editing()),
+            "back" if s.get_shortcuts_editing() => s.set_shortcuts_editing(false),
             "recent" => {
                 let urls = self.visited.iter().map(|(_, u)| u.as_str());
                 if let Some(r) = start::recent_urls(urls).get(i as usize) {
@@ -526,21 +614,25 @@ impl Model {
                 self.editing = true;
                 self.suggest(&s.get_edit_text());
             }
-            "edited" => self.suggest(&s.get_edit_text()),
+            "edited" => {
+                // typing: the suggestions are for the typed text now
+                self.clip = None;
+                self.suggest(&s.get_edit_text());
+            }
             "go" => {
                 let text = s.get_edit_text();
                 if !text.trim().is_empty() {
-                    let url = input::parse(&text);
-                    // a search goes to the engine Settings chose
-                    let url = if url == input::search(&text) {
-                        self.lib.search(&text)
-                    } else {
-                        url
-                    };
+                    let url = self.typed(&text);
                     return self.go(ui, url);
                 }
             }
+            // Paste and go comes first when the clipboard has text
+            "suggestion" if i == 0 && self.clip.is_some() => {
+                let url = self.typed(&self.clip.clone().unwrap_or_default());
+                return self.go(ui, url);
+            }
             "suggestion" => {
+                let i = i - i32::from(self.clip.is_some());
                 let url = match self.suggestions.get(i as usize) {
                     Some(Suggestion::History(_, u) | Suggestion::Bookmark(_, u)) => u.clone(),
                     Some(Suggestion::Search(t)) => self.lib.search(t),
@@ -579,6 +671,8 @@ impl Model {
             },
             "forward" if !self.showing_web => self.showing_web = !self.live.url.is_empty(),
             "forward" if self.live.forward => return Some(Command::Forward),
+            // a long-press of ← or → (WB9c): the engine answers with the tab's history list
+            "history-list" if self.showing_web => return Some(Command::HistoryList),
             "reload" | "retry" if self.live.crashed => return self.go(ui, self.live.url.clone()),
             "retry" => {
                 // Servo doesn't always report Started for a reload: the error page ends here (review)
@@ -622,6 +716,14 @@ impl Model {
                 }
                 _ => {}
             },
+            "select" if matches!(self.control, Control::Go(_)) => {
+                if let Control::Go(steps) = core::mem::take(&mut self.control)
+                    && let Some(&n) = steps.get(i as usize)
+                    && n != 0
+                {
+                    return Some(Command::Go(n));
+                }
+            }
             "select" if matches!(self.control, Control::Move(_)) => {
                 if let Control::Move(b) = core::mem::take(&mut self.control) {
                     self.lib.moved(b, i.max(0) as usize);
@@ -663,10 +765,18 @@ impl Model {
                     });
                 }
             }
-            "login" if i == 0 => {
+            // 0 Never, 1 Not now, 2 Save (B11: only with the store enabled); the engine drops the password unless saved
+            "login" => {
                 let site = core::mem::take(&mut self.offer_site);
-                if !self.never_save.contains(&site) {
+                if i == 0 && !self.never_save.contains(&site) {
                     self.never_save.push(site);
+                }
+                if let Some(id) = self.offer_id.take() {
+                    return Some(Command::Answer {
+                        id,
+                        ok: i == 2 && neoweb_core::passwords::PASSWORDS_ENABLED,
+                        text: String::new(),
+                    });
                 }
             }
             "upload-cancel" => {
@@ -676,6 +786,29 @@ impl Model {
                         paths: Vec::new(),
                     });
                 }
+            }
+            // br2-video's controls (WB7c): neoweb-proto's MediaOp numbers; volume mutes or gives the sound back
+            "video" => {
+                let volume = self.live.media.as_ref().map_or(100, |m| m.volume);
+                let (op, value) = match i {
+                    0 => (MediaOp::Play, 0),
+                    1 => (MediaOp::Pause, 0),
+                    3 if volume > 0 => {
+                        self.unmute = volume;
+                        (MediaOp::Volume, 0)
+                    }
+                    3 if self.unmute > 0 => (MediaOp::Volume, u32::from(self.unmute)),
+                    3 => (MediaOp::Volume, 100),
+                    _ => (MediaOp::ExitFullscreen, 0),
+                };
+                return Some(Command::MediaOp { op, value });
+            }
+            "video-seek" => {
+                let dur = self.live.media.as_ref().map_or(0, |m| m.dur_ms);
+                return Some(Command::MediaOp {
+                    op: MediaOp::Seek,
+                    value: media::seek_ms(i, dur),
+                });
             }
             // "upload" opens Files (App needed: run's loop); "login" waits for WB6's store
             // tabs, Options, bookmarks, site info, edit shortcuts: UI2–UI5
@@ -751,9 +884,31 @@ impl Model {
                 };
                 ui.invoke_show_sheet(2);
             }
+            Event::HistoryList { current, urls } => {
+                let rows = controls::history_list(current, &urls, |u| {
+                    let visit = self.lib.history.list.iter().rev().find(|v| v.url == u);
+                    visit.map(|v| v.title.clone())
+                });
+                let items: Vec<SelectItem> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (label, shown, _))| SelectItem {
+                        id: n as u32,
+                        label: label.clone(),
+                        disabled: false,
+                        selected: *shown,
+                    })
+                    .collect();
+                s.set_select_rows(select_rows(&items));
+                s.set_select_multiple(false);
+                self.control = Control::Go(rows.into_iter().map(|(.., n)| n).collect());
+                ui.invoke_show_sheet(2);
+            }
             Event::FilePick { id, accept, .. } => {
-                // shortcut: no recent files yet (Files keeps no list another app can read)
-                s.set_recent_files(model(Vec::new()));
+                // shortcut: every recent file, whatever the page accepts; filter by `accept` if it confuses
+                let rows: Vec<RecentFile> =
+                    self.lib.uploads.iter().map(|p| recent_file(p)).collect();
+                s.set_recent_files(model(rows));
                 self.control = Control::Upload { id, accept };
                 ui.invoke_show_sheet(3);
             }
@@ -781,10 +936,7 @@ impl Model {
                 }
             }
             Event::Created { tab, opener } => {
-                if let (Some(cur), Some(img)) = (self.tabs.current, self.frame.take()) {
-                    self.thumbs.retain(|(t, _)| *t != cur);
-                    self.thumbs.push((cur, thumb(&img)));
-                }
+                self.keep_thumb();
                 let c = self.tabs.created(tab, opener);
                 for tab in c.free {
                     self.out.push(Command::Close { tab });
@@ -803,11 +955,13 @@ impl Model {
                     let _ = app.note("Too long to copy", "");
                 }
             }
-            Event::Login { user } => {
-                // B11: no secure store yet, so the sheet only says it; Never is remembered for this run. Not over
-                // another sheet, whose request would lose its answer (review #5); Never takes the site shown (#12).
+            Event::Login { id, user } => {
+                // B11: Save only once the store is enabled (passwords::PASSWORDS_ENABLED); Never is remembered for
+                // this run. Not over another sheet, whose request would lose its answer (review #5); Never takes the
+                // site shown (#12). An offer not shown is never answered: the engine keeps only the latest one.
                 if !self.never_save.contains(&site) && !ui.get_sheet_open() {
                     self.offer_site = site.clone();
+                    self.offer_id = Some(id);
                     s.set_sheet_site(site.as_str().into());
                     s.set_sheet_text(user.as_str().into());
                     ui.invoke_show_sheet(4);
@@ -846,11 +1000,33 @@ impl Model {
         None
     }
 
-    /// Open Files to pick the file a page asked for (br2-upload's choice `i`: 0 Photos, 1 Files, 2 Memory card).
+    /// Open Files to pick the file a page asked for (br2-upload's choice `i`: 0 Photos, 1 Files, 2 Memory card), or
+    /// send recent file `i - 10`.
     fn pick(&mut self, app: &App, i: i32) -> Option<Command> {
         let Control::Upload { id, accept } = core::mem::take(&mut self.control) else {
             return None;
         };
+        if i >= 10 {
+            let path = self
+                .lib
+                .uploads
+                .get(i as usize - 10)
+                .cloned()
+                .unwrap_or_default();
+            self.picks += 1;
+            let paths = match copy_path_for_engine(&path, self.picks) {
+                Ok(p) => {
+                    self.lib.uploaded(&path);
+                    alloc::vec![p]
+                }
+                Err(e) => {
+                    dprintln!("neoweb: upload copy {}", e);
+                    let _ = app.note("Can't read that file", "");
+                    Vec::new()
+                }
+            };
+            return Some(Command::Files { id, paths });
+        }
         let mut filter = controls::picker_filter(&accept, i == 0);
         // the shell's OPEN takes 256 bytes of argument: a longer filter would cancel the picker (review #11)
         if filter.len() > ipc::ARG_MAX {
@@ -877,8 +1053,17 @@ impl Model {
         let id = self.picking.take()?;
         self.picks += 1;
         let pick = self.picks;
-        let paths = match app.result_file().map(|f| copy_for_engine(&f, pick)) {
-            Some(Ok(path)) => alloc::vec![path],
+        let copied = app.result_file().map(|f| {
+            let file = f.file();
+            copy_for_engine(&file, pick).map(|path| (path, file.full_name()))
+        });
+        let paths = match copied {
+            Some(Ok((path, name))) => {
+                if let Ok(name) = name {
+                    self.lib.uploaded(&name);
+                }
+                alloc::vec![path]
+            }
             Some(Err(e)) => {
                 dprintln!("neoweb: upload copy {}", e);
                 let _ = app.note("Can't read that file", "");
@@ -889,12 +1074,28 @@ impl Model {
         Some(Command::Files { id, paths })
     }
 
+    /// The address typed (or pasted): an address, else a search with the engine Settings chose.
+    fn typed(&self, text: &str) -> String {
+        let url = input::parse(text);
+        if url == input::search(text) {
+            self.lib.search(text)
+        } else {
+            url
+        }
+    }
+
     fn suggest(&mut self, text: &str) {
         self.suggestions =
             input::suggest(text, &self.lib.history.pairs(), &self.lib.bookmarks.list);
     }
 
     fn crash(&mut self, ui: &BrowserApp, reason: String) {
+        // the engine's connection ends here too ("engine IPC <error>"): say why (debug lines stay under 256 bytes)
+        dprintln!(
+            "neoweb: crash: {}",
+            &reason[..reason.floor_char_boundary(160)]
+        );
+        self.page_rows = None; // the engine's hold on the surface ended with it
         self.live.apply(Event::Crashed(reason));
         self.fingers.take();
         ui.global::<BrowserState>()
@@ -904,6 +1105,9 @@ impl Model {
 
     fn apply(&mut self, event: Event) {
         let visit = matches!(event, Event::Url(_) | Event::Title(_));
+        if matches!(event, Event::Load(neoweb_proto::Load::Started)) {
+            self.chrome.show(0.0);
+        }
         self.live.apply(event);
         if visit && let Some(tab) = self.tabs.current {
             self.tabs.info(tab, &self.live.url, &self.live.title);
@@ -939,7 +1143,17 @@ impl Model {
         let InputEvent::Touch { id, x, y, phase } = input else {
             return None;
         };
-        let y = y - ui.get_page_top_px();
+        let surface_y = y;
+        // full screen (WB7c): the video's controls take every touch; another element gets them turned back from
+        // landscape (neoapp's dispatch_touch) and at the engine's half size (resize)
+        let (x, y) = if self.showing_web && self.live.fullscreen {
+            if self.live.media.is_some() {
+                return None;
+            }
+            (y / 2, (ui.get_page_height_px() - 1 - x) / 2)
+        } else {
+            (x, y - ui.get_page_top_px())
+        };
         // an open sheet, Opened pages or a library view takes the touches (Codex review #1), and so does the
         // selection bar's band (its y is in surface px; `y` here is the page's)
         let st = ui.global::<BrowserState>();
@@ -1003,18 +1217,85 @@ impl Model {
                 self.press = None;
             }
         }
-        self.fingers
-            .route(id, phase, in_page)
-            .then(|| Command::Touch {
-                kind: match phase {
-                    TouchPhase::Down => TouchKind::Down,
-                    TouchPhase::Move => TouchKind::Move,
-                    TouchPhase::Up => TouchKind::Up,
-                },
-                id: id.into(),
-                x,
-                y,
-            })
+        let to_page = self.fingers.route(id, phase, in_page);
+        if to_page && !self.live.fullscreen {
+            self.dragged(ui, id, phase, surface_y);
+        }
+        // what a drag gave the engine (Touch isn't on the command log), at its lift
+        match phase {
+            TouchPhase::Down => self.drag_log = (0, surface_y),
+            TouchPhase::Move if to_page => self.drag_log.0 += 1,
+            TouchPhase::Up => dprintln!(
+                "neoweb: touch up {} px from its press, {} moves to the page (up: {}), chrome {}, direct {}",
+                surface_y - self.drag_log.1,
+                self.drag_log.0,
+                to_page,
+                self.chrome.shown(),
+                self.page_rows.is_some()
+            ),
+            _ => {}
+        }
+        to_page.then(|| Command::Touch {
+            kind: match phase {
+                TouchPhase::Down => TouchKind::Down,
+                TouchPhase::Move => TouchKind::Move,
+                TouchPhase::Up => TouchKind::Up,
+            },
+            id: id.into(),
+            x,
+            y,
+        })
+    }
+
+    /// One finger dragging the page moves the chrome (a second finger, a pinch, stops it until the next press). Surface
+    /// y, not the page's: the page moves when the chrome hides.
+    fn dragged(&mut self, ui: &BrowserApp, id: u8, phase: TouchPhase, y: i32) {
+        match (phase, self.page_drag) {
+            (TouchPhase::Down, None) => self.page_drag = Some((id, y)),
+            (TouchPhase::Down, Some(_)) => self.page_drag = None,
+            (TouchPhase::Move, Some((d, last))) if d == id => {
+                self.page_drag = Some((id, y));
+                self.chrome
+                    .dragged((last - y) as f32 / ui.global::<Theme>().get_dp());
+            }
+            (TouchPhase::Up, Some((d, _))) if d == id => self.page_drag = None,
+            _ => {}
+        }
+    }
+
+    /// B02: the chrome shows while anything but reading goes on, and scrolling starts a run afresh after it.
+    fn settle_chrome(&mut self, ui: &BrowserApp) {
+        let busy = !self.showing_web
+            || self.editing
+            || self.finding
+            || self.page_keys > 0
+            || !self.selection.is_empty()
+            || self.live.loading.active()
+            || self.live.crashed
+            || self.live.error.is_some()
+            || self.captive.is_some()
+            || ui.get_sheet_open();
+        if busy {
+            self.chrome.show(self.chrome.offset());
+        }
+    }
+
+    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it.
+    fn page_direct(&self, ui: &BrowserApp) -> bool {
+        let st = ui.global::<BrowserState>();
+        !self.page_refused
+            && self.showing_web
+            && st.get_page() == 4
+            && self.frame.is_some()
+            && !self.live.fullscreen
+            && !self.surface
+            && !self.editing
+            && !self.finding
+            && self.selection.is_empty()
+            && !ui.get_sheet_open()
+            && !st.get_tabs_open()
+            && st.get_library() == 0
+            && ui.global::<Kit>().get_layers() == 0
     }
 
     /// Put the model into the UI.
@@ -1081,28 +1362,47 @@ impl Model {
         s.set_count(count_label(self.tabs.list.len()).as_str().into());
         s.set_finding(self.finding);
         s.set_bookmarked(self.showing_web && self.lib.bookmarks.is_bookmarked(&self.live.url));
-        s.set_desktop_site(self.desktop);
+        s.set_is_shortcut(self.showing_web && self.lib.shortcuts.has(&self.live.url));
+        let tiles: Vec<ShortcutTile> = self
+            .lib
+            .shortcuts
+            .0
+            .iter()
+            .map(|t| ShortcutTile {
+                letters: t.letters.as_str().into(),
+                label: t.label.as_str().into(),
+                color: slint::Color::from_argb_encoded(0xff00_0000 | t.color),
+            })
+            .collect();
+        s.set_shortcuts(keep(&self.shortcut_rows, tiles));
+        if self.showing_web || self.editing {
+            s.set_shortcuts_editing(false);
+        }
+        s.set_desktop_site(self.lib.settings.desktop_site);
         if self.selection.is_empty() {
             s.set_selection_shown(false);
         }
         s.set_loading(self.showing_web && self.live.loading.active());
         s.set_progress(self.live.loading.progress());
         s.set_editing(self.editing);
-        // shortcut: the chrome stays shown on live pages (no scroll offset from the engine yet); WB5
-        s.set_chrome_shown(true);
+        s.set_chrome_shown(self.chrome.shown());
         let urls = self.visited.iter().map(|(_, u)| u.as_str());
         let recents: Vec<SharedString> = start::recent(urls)
             .into_iter()
             .map(SharedString::from)
             .collect();
-        s.set_recents(model(recents));
-        let rows: Vec<Suggest> = self
-            .suggestions
-            .iter()
-            .map(|r| match r {
+        s.set_recents(keep(&self.recent_rows, recents));
+        let paste = self.clip.iter().map(|t| Suggest {
+            kind: 3,
+            title: "".into(),
+            url: t.as_str().into(),
+        });
+        let rows: Vec<Suggest> = paste
+            .chain(self.suggestions.iter().map(|r| match r {
                 Suggestion::History(t, u) => Suggest {
                     kind: 0,
-                    title: t.as_str().into(),
+                    // a page with no title shows its address
+                    title: if t.is_empty() { bare(u) } else { t.as_str() }.into(),
                     url: bare(u).into(),
                 },
                 Suggestion::Bookmark(t, u) => Suggest {
@@ -1115,9 +1415,43 @@ impl Model {
                     title: t.as_str().into(),
                     url: "".into(),
                 },
-            })
+            }))
             .collect();
-        s.set_suggestions(model(rows));
+        s.set_suggestions(keep(&self.suggest_rows, rows));
+        // br2-video (WB7c): full screen, and the controls once the page reports its media
+        let full = self.showing_web && self.live.fullscreen;
+        s.set_fullscreen(full);
+        if !full {
+            s.set_video_controls(true); // the next full screen starts with them
+        }
+        let video = self.live.media.as_ref().filter(|_| full);
+        s.set_video_media(video.is_some());
+        if let Some(v) = video {
+            let domain = if v.domain.is_empty() {
+                header.domain.as_str()
+            } else {
+                v.domain.as_str()
+            };
+            s.set_video_title(v.title.as_str().into());
+            s.set_video_domain(domain.into());
+            s.set_video_playing(v.playing);
+            s.set_video_muted(v.volume == 0);
+            s.set_video_time(media::clock(v.pos_ms).as_str().into());
+            s.set_video_live(v.dur_ms == 0);
+            let total = if v.dur_ms == 0 {
+                String::new()
+            } else {
+                media::clock(v.dur_ms)
+            };
+            s.set_video_total(total.as_str().into());
+            s.set_video_played(media::fraction(v.pos_ms, v.dur_ms));
+            s.set_video_buffered(media::fraction(v.buffered_ms, v.dur_ms));
+        }
+    }
+
+    /// The page's media plays: the screen stays on (inline too, WB7c).
+    fn playing(&self) -> bool {
+        self.showing_web && self.live.media.as_ref().is_some_and(|m| m.playing)
     }
 }
 
@@ -1160,10 +1494,38 @@ fn select_rows(items: &[SelectItem]) -> ModelRc<SelectRow> {
     )
 }
 
+/// A recent upload (a full Symbian path) as br2-upload lists it: its name, its folder, a photo or not.
+fn recent_file(path: &str) -> RecentFile {
+    let (dir, name) = path.rsplit_once('\\').unwrap_or(("", path));
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    RecentFile {
+        name: name.into(),
+        detail: dir.into(),
+        image: matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+        ),
+    }
+}
+
+/// Copy a recent upload (its full path) for the engine, as `copy_for_engine`.
+fn copy_path_for_engine(path: &str, pick: u32) -> Result<String, i32> {
+    use e32::fs::{File, Fs, mode};
+    let fs = Fs::connect()?;
+    let f = File::open(
+        &fs,
+        path,
+        mode::READ | mode::SHARE_READERS_ONLY | mode::BIG_FILE,
+    )?;
+    copy_for_engine(&f, pick)
+}
+
 /// Copy a file Files handed over into the engine's upload folder; its path there, as the engine names it.
-fn copy_for_engine(f: &e32::fs::SharedFile, pick: u32) -> Result<String, i32> {
+fn copy_for_engine(src: &e32::fs::File, pick: u32) -> Result<String, i32> {
     use e32::fs::{Fs, mode};
-    let src = f.file();
     // a folder per pick keeps two files of one name apart (Servo reads the path again when the form is sent)
     let path = controls::upload_path(&src.full_name()?).replacen(
         controls::UPLOAD_DIR,
@@ -1245,11 +1607,30 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
 }
 
+/// `rows` in a model that lives across `show`s, reset only when they change: a new model (or a reset) makes every
+/// row again, so a row pressed then is gone before the finger lifts and its tap is lost. For lists set on every event.
+/// Changed rows of the same count are updated in place, which keeps their items (a download's progress).
+fn keep<T: Clone + PartialEq + 'static>(m: &Rc<VecModel<T>>, rows: Vec<T>) -> ModelRc<T> {
+    if m.row_count() == rows.len() {
+        for (i, r) in rows.into_iter().enumerate() {
+            if m.row_data(i).as_ref() != Some(&r) {
+                m.set_row_data(i, r);
+            }
+        }
+    } else {
+        m.set_vec(rows);
+    }
+    ModelRc::from(m.clone())
+}
+
 /// An address as the suggestions list shows it: no scheme.
 fn bare(url: &str) -> &str {
     url.trim_start_matches("https://")
         .trim_start_matches("http://")
 }
+
+/// The tab list kept across Quit (WB9c), in NEOWEB's private folder.
+const TABS_FILE: &str = "tabs.txt";
 
 fn run() -> Result<(), i32> {
     let app = App::connect()?;
@@ -1265,19 +1646,24 @@ fn run() -> Result<(), i32> {
         dprintln!("neoweb: language not watched {}", e);
     }
     neoapp::font_scale!(ui, app);
-    let tiles: Vec<ShortcutTile> = start::SHORTCUTS
-        .iter()
-        .map(|t| ShortcutTile {
-            letters: t.letters.into(),
-            label: t.label.into(),
-            color: slint::Color::from_argb_encoded(0xff00_0000 | t.color),
-        })
-        .collect();
-    ui.global::<BrowserState>().set_shortcuts(model(tiles));
-    let mut m = Model::default();
-    m.lib = library::Library::load();
-    m.desktop = m.lib.settings.desktop_site;
-    m.tabs.open(START);
+    ui.global::<BrowserState>()
+        .set_login_can_save(neoweb_core::passwords::PASSWORDS_ENABLED);
+    let mut m = Model {
+        lib: library::Library::load(),
+        ..Model::default()
+    };
+    // the tabs open at the last Quit (WB9c): the current one's page loads when the engine starts
+    m.tabs = Tabs::decode(&library::load(TABS_FILE));
+    match m.tabs.current().cloned() {
+        Some(t) => {
+            m.showing_web = t.url != START;
+            m.live.url = t.url;
+            m.live.title = t.title;
+        }
+        None => {
+            m.tabs.open(START);
+        }
+    }
     m.show(&ui);
     let actions = Rc::new(RefCell::new(VecDeque::new()));
     let queue = actions.clone();
@@ -1314,6 +1700,7 @@ fn run() -> Result<(), i32> {
                     let event = event?;
                     next.set(shell_event(&app));
                     if event == AppEvent::Quit {
+                        let _ = library::save(TABS_FILE, &m.tabs.encode());
                         return Ok(());
                     }
                     let page_typing =
@@ -1330,6 +1717,13 @@ fn run() -> Result<(), i32> {
                         app.handle(&event);
                     }
                     match event {
+                        // Back leaves a page's full screen first (WB7c)
+                        AppEvent::Back if m.showing_web && m.live.fullscreen => {
+                            m.out.push(Command::MediaOp {
+                                op: MediaOp::ExitFullscreen,
+                                value: 0,
+                            })
+                        }
                         // the kit's sheets close first (their cancel comes back as an action)
                         AppEvent::Back if neoapp::kit_back!(ui) => {}
                         AppEvent::Back => actions.borrow_mut().push_back(("back".into(), 0)),
@@ -1352,6 +1746,16 @@ fn run() -> Result<(), i32> {
                                 m.note = Some("Browsing data cleared");
                             }
                         }
+                        // only the reloaded page's NOTE has an action (ui.md, br2-evicted)
+                        AppEvent::NoteAction => {
+                            dprintln!("neoweb: note action");
+                            let q = Query {
+                                text: WHY.into(),
+                                buttons: alloc::vec!["OK".into()],
+                                destructive: false,
+                            };
+                            let _ = app.query(&q);
+                        }
                         AppEvent::Notified { id, action } => {
                             m.lib.notified(&app, &ui, id, action.into())
                         }
@@ -1372,9 +1776,9 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         AppEvent::Open {
-                            page: PAGE_DOWNLOADS,
+                            page: page @ (PAGE_DOWNLOADS | PAGE_SETTINGS),
                         } => {
-                            ui.invoke_show_library(3);
+                            ui.invoke_show_library(i32::from(page));
                             m.lib.show(&ui);
                         }
                         AppEvent::Answer { i } => {
@@ -1386,6 +1790,11 @@ fn run() -> Result<(), i32> {
                                 });
                             }
                         }
+                        // ui.md: a hidden page pauses its media
+                        AppEvent::Visible(false) if m.playing() => m.out.push(Command::MediaOp {
+                            op: MediaOp::Pause,
+                            value: 0,
+                        }),
                         AppEvent::Visible(true) => {
                             if !core::mem::replace(&mut m.owner.jobs.shown, true)
                                 && matches!(connection, Connection::Offline)
@@ -1402,6 +1811,7 @@ fn run() -> Result<(), i32> {
                 Either::Right(Either::Left(update)) => {
                     result = update.and_then(|update| match update {
                         Update::Connected => {
+                            (m.page_rows, m.page_refused) = (None, false);
                             let size = resize(&app, &ui);
                             connection.send(size.clone())?;
                             m.sent = Some(size);
@@ -1421,6 +1831,42 @@ fn run() -> Result<(), i32> {
                             }
                             Ok(())
                         }
+                        // WB9b: the page is in the surface already: show what changed
+                        Update::Event(Event::Frame {
+                            seq,
+                            buffer: SURFACE_FRAME,
+                            width,
+                            height,
+                            dirty,
+                        }) => {
+                            if let Some((top, rows)) = m.page_rows {
+                                let t = e32::time::fast_counter();
+                                let y = dirty.y.clamp(0, rows);
+                                let h = (dirty.y + dirty.h).clamp(y, rows) - y;
+                                let r = neoui_proto::Rect::new(dirty.x.max(0), top + y, dirty.w.max(0) as u32, h as u32);
+                                if let Err(e) = app.damage(r) {
+                                    dprintln!("neoweb: damage {:?}: {}", r, e);
+                                }
+                                stats.add(0, us_since(t));
+                                // every 2 s, the engine's sample of the same rows is on its log (neowebe: direct)
+                                let now = e32::time::millis();
+                                let all = neoui_proto::Rect::new(0, top, width, height.min(rows.max(0) as u32));
+                                if now >= m.sample_at
+                                    && let Some(mut t) = app.raw_target(all)
+                                {
+                                    m.sample_at = now + 2000;
+                                    let (w, h, stride) = (t.rect.w as usize, t.rect.h as usize, t.stride);
+                                    dprintln!(
+                                        "neoweb: direct rows {}+{}, damage {:?}, rows sample {:08x}",
+                                        top,
+                                        rows,
+                                        r,
+                                        rows_sample(t.pixels(), stride, w, h)
+                                    );
+                                }
+                            }
+                            connection.send(Command::FrameShown { seq })
+                        }
                         Update::Event(Event::Frame {
                             seq,
                             buffer,
@@ -1428,7 +1874,9 @@ fn run() -> Result<(), i32> {
                             height,
                             ..
                         }) => {
-                            if m.showing_web {
+                            // a frame posted before the engine had the rows: Slint drawing it now would cover the
+                            // engine's own (WB9b)
+                            if m.showing_web && m.page_rows.is_none() {
                                 let t = e32::time::fast_counter();
                                 let image = connection.frame(buffer, width, height)?;
                                 m.frame = Some(image.clone());
@@ -1436,6 +1884,18 @@ fn run() -> Result<(), i32> {
                                 framed = Some(us_since(t));
                             }
                             connection.send(Command::FrameShown { seq })
+                        }
+                        // WB7c's direct path: a picture is in the surface; show it, then the engine may write again
+                        Update::Event(Event::VideoFrame { seq }) => {
+                            if m.surface {
+                                let _ = app.damage(neoui_proto::Rect::new(
+                                    0,
+                                    0,
+                                    app.width as u32,
+                                    app.height() as u32,
+                                ));
+                            }
+                            connection.send(Command::VideoShown { seq })
                         }
                         Update::Event(Event::Crashed(reason)) => {
                             dprintln!("neoweb: page crashed {}", reason);
@@ -1457,7 +1917,8 @@ fn run() -> Result<(), i32> {
                             | Event::TabInfo { .. }
                             | Event::Created { .. }
                             | Event::Download { .. }
-                            | Event::SiteInfo { .. }),
+                            | Event::SiteInfo { .. }
+                            | Event::HistoryList { .. }),
                         ) => match m.control(&app, &ui, event) {
                             Some(answer) => connection.send(answer),
                             None => Ok(()),
@@ -1466,7 +1927,12 @@ fn run() -> Result<(), i32> {
                             // The engine may publish its initial blank document before the first Load: only a shown
                             // page takes events (an empty address never blanks the one typed).
                             if m.showing_web && !matches!(&event, Event::Url(u) if u.is_empty()) {
+                                let was = m.playing();
                                 m.apply(event);
+                                // an ended video gets its controls back, which also ends the direct path below
+                                if media::stopped(was, m.live.media.as_ref()) {
+                                    ui.global::<BrowserState>().set_video_controls(true);
+                                }
                                 m.show(&ui);
                             }
                             Ok(())
@@ -1542,9 +2008,11 @@ fn run() -> Result<(), i32> {
                 e32::process::exit(0);
             }
             if let Some(note) = m.note.take() {
-                let _ = app.note(note, "");
+                let r = app.note(note, if note == EVICTED { "Why?" } else { "" });
+                dprintln!("neoweb: note {} {:?}", note, r);
             }
             m.lib.save();
+            m.settle_chrome(&ui);
             m.show(&ui);
             sync(&app, &ui, &mut m, &mut shown)?;
             // the page area changed (the keyboard came or went): tell the engine once
@@ -1552,13 +2020,107 @@ fn run() -> Result<(), i32> {
             if m.sent.as_ref() != Some(&size) && connection.send(size.clone()).is_ok() {
                 m.sent = Some(size);
             }
+            // WB9b: page frames straight into the surface while nothing of NEOWEB's lies over the page. The rows come
+            // back before Slint draws over them (and before the video path takes the surface), the page as the engine
+            // left it becoming Slint's picture again.
+            let online = matches!(connection, Connection::Online { .. });
+            let rows = (
+                ui.get_page_top_px(),
+                ui.get_page_height_px().min(ui.get_page_layout_px()),
+            );
+            let want = (online && m.page_direct(&ui)).then_some(rows);
+            if m.page_rows.is_some() && m.page_rows != want {
+                let _ = connection.surface(None);
+                if let Some((top, n)) = m.page_rows.take()
+                    && let Some(img) = snapshot(&app, top, n, ui.get_page_layout_px())
+                {
+                    m.frame = Some(img.clone());
+                    ui.global::<BrowserState>().set_frame(img);
+                    // Opened pages was filled before the rows came back, with the frame from before them
+                    if ui.global::<BrowserState>().get_tabs_open() {
+                        m.show_tabs(&ui);
+                    }
+                }
+            }
+            let now = e32::time::millis();
+            if want.is_none() || m.page_want.map(|(r, _)| r) != want {
+                m.page_want = want.map(|r| (r, now));
+            }
+            // WB7c's direct path: while the controls are hidden, the playing full-screen video draws straight into the
+            // surface (shortcut: the controls' own 3 s timer hides them, seen at the next event, about a second later)
+            let want = m.playing()
+                && m.live.fullscreen
+                && !ui.global::<BrowserState>().get_video_controls();
+            if want != m.surface {
+                let target = app
+                    .surface_handle()
+                    .map(|h| (h, app.width as i32, app.height() as i32, 1));
+                let target = if want { target } else { None };
+                if (!want || target.is_some()) && connection.surface(target).is_ok() {
+                    m.surface = want;
+                    if !want {
+                        // WB9d: Slint's partial repaint takes the surface for its own last frame, but the video wrote
+                        // all of it, and a tap's controls are drawn inside `next_event` while a picture is still being
+                        // written: repaint everything now that the engine has stopped (a landscape change is neoapp's
+                        // only way to a full repaint; shortcut: add `App::repaint_all` to neoapp at the next pin bump)
+                        let full = m.showing_web && m.live.fullscreen;
+                        app.set_landscape(!full);
+                        app.set_landscape(full);
+                    }
+                }
+            }
             let t = e32::time::fast_counter();
             app.redraw()?;
             if let Some(copy) = framed.take() {
                 stats.add(copy, us_since(t));
             }
+            // the rows go to the engine after Slint's last drawing there, once they held still (a whole frame comes)
+            if m.page_rows.is_none()
+                && let Some((r @ (top, n), since)) = m.page_want
+                && now - since >= SETTLE_MS
+                && let Some(h) = app.surface_handle()
+            {
+                match connection.surface(Some((h, app.width as i32, n, -1 - top))) {
+                    Ok(()) => m.page_rows = Some(r),
+                    Err(e) => {
+                        dprintln!("neoweb: page surface {}", e);
+                        m.page_refused = e == e32::sys::err::KERR_NOT_SUPPORTED;
+                        m.page_want = None; // tried again once the rows hold still again
+                    }
+                }
+            }
         }
     })
+}
+
+/// WB9b's check that the engine's frames are in the rows: every 61st pixel of `h` rows `w` wide (`stride` apart),
+/// summed, as the engine's `rows_sample` does.
+fn rows_sample(px: &[u32], stride: usize, w: usize, h: usize) -> u32 {
+    (0..w * h)
+        .step_by(61)
+        .fold(0u32, |a, i| a.wrapping_add(px[i / w * stride + i % w]))
+}
+
+/// WB9b: the page as the engine left it in the surface rows `top`.. (`rows` of them), `layout` rows tall: Slint's
+/// picture of it again. Rows past `rows` (under the footer) are white until the engine's next frame.
+fn snapshot(app: &App, top: i32, rows: i32, layout: i32) -> Option<slint::Image> {
+    let mut t = app.raw_target(neoui_proto::Rect::new(
+        0,
+        top,
+        app.width as u32,
+        rows.max(0) as u32,
+    ))?;
+    let (w, h, stride) = (t.rect.w as usize, t.rect.h as usize, t.stride);
+    let px = t.pixels();
+    let mut img = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, (layout as u32).max(h as u32));
+    let out = img.make_mut_slice();
+    out.fill(Rgb8Pixel::new(255, 255, 255));
+    for (y, row) in out.chunks_exact_mut(w).take(h).enumerate() {
+        for (d, &s) in row.iter_mut().zip(&px[y * stride..]) {
+            *d = Rgb8Pixel::new((s >> 16) as u8, (s >> 8) as u8, s as u8);
+        }
+    }
+    Some(slint::Image::from_rgb8(img))
 }
 
 async fn shell_event(app: &App) -> Result<AppEvent, i32> {
@@ -1589,10 +2151,17 @@ async fn wake(app: &App) {
 }
 
 fn resize(app: &App, ui: &BrowserApp) -> Command {
+    // shortcut: full screen (2160 x 1080) asks for half the pixels, as the engine's frame buffers are 1080 wide; the
+    // picture is scaled up (WebPage's fill) until the direct path draws video frames itself
+    let half = if ui.global::<BrowserState>().get_fullscreen() {
+        2
+    } else {
+        1
+    };
     Command::Resize {
-        w: ui.get_page_width_px() as u32,
-        h: ui.get_page_height_px() as u32,
-        dpr_milli: (app.dp * 1000.0 + 0.5) as u32,
+        w: ui.get_page_width_px() as u32 / half,
+        h: ui.get_page_layout_px() as u32 / half,
+        dpr_milli: (app.dp * 1000.0 / half as f32 + 0.5) as u32,
     }
 }
 
@@ -1612,11 +2181,15 @@ fn sync(app: &App, ui: &BrowserApp, m: &mut Model, shown: &mut Page) -> Result<(
     } else {
         &m.live.title
     };
+    let full = m.showing_web && m.live.fullscreen;
     let page = Page {
         title: title[..title.floor_char_boundary(ipc::TITLE_MAX)].into(),
         can_back: m.editing || m.showing_web || ui.global::<Kit>().get_layers() > 0,
-        ..Page::default()
+        // br2-video (WB7c): no status bar or nav, landscape; the screen stays on while media plays, inline too
+        full,
+        awake: full || m.playing(),
     };
+    app.set_landscape(full);
     if page != *shown {
         app.page(&page)?;
         *shown = page;

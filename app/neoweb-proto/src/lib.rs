@@ -33,6 +33,29 @@
 //!   [`Command::AllowCert`] opens the site anyway (only when Settings allows it, B10). [`Command::SiteInfo`] asks for
 //!   the site's connection and certificate ([`Event::SiteInfo`]); [`Command::ClearSite`] clears its cookies and data.
 //!
+//! - **Logins (1.6, WB8e):** [`Command::Prefs`] carries Settings' JavaScript switch and cookie rule (sent at start and
+//!   on change; JavaScript applies from the next load). [`Event::Login`] has an id: Save password answers it with
+//!   [`Command::Answer`] `ok` (the engine stores the sign-in it holds), Never and Not now with `!ok`.
+//!
+//! - **Media (1.6, WB7c):** the shown page's media reports [`Event::Media`] (NEOWEB keeps the screen on while it plays)
+//!   and its full screen [`Event::Fullscreen`]; NEOWEB draws `br2-video`'s controls over it and answers with
+//!   [`Command::MediaOp`]. A hidden NEOWEB pauses the media.
+//!
+//! - **The direct video path (1.7, WB7c):** in full screen with the controls hidden, NEOWEB hands the engine its neoui
+//!   surface ([`func::SURFACE`]). The engine then paints no page: the playing video converts each picture straight into
+//!   the surface and sends [`Event::VideoFrame`] at its time; NEOWEB shows it (neoui `DAMAGE`) and answers
+//!   [`Command::VideoShown`], after which the engine may write the surface again. `SURFACE` with no handle ends it.
+//!
+//! - **Tabs and parts (1.8, WB9c):** every event names its tab ([`NO_TAB`] when it is about none: downloads, the
+//!   engine) and goes in one or more NEXT_EVENT parts ([`parts`], joined by [`Joiner`]), so a `<select>`'s list or a
+//!   long link is no longer cut at [`EVENT_MAX`]. NEOWEB takes only the events of the tab it last showed ([`route`]):
+//!   a late event of another tab is dropped, its frame given back and its control answered as cancelled.
+//!   [`Command::HistoryList`] asks for the shown tab's session history ([`Event::HistoryList`], the list a long-press
+//!   of ← or → shows); [`Command::Go`] goes that many steps back or forward.
+//!
+//! - **The JIT switch (1.9, WB9b):** [`Command::Prefs`] also carries Settings' JavaScript JIT switch; the engine keeps
+//!   it as a file in its private folder and applies it from its next start (Servo takes JIT prefs only when built).
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -45,11 +68,20 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 5, 0);
+pub const VERSION: (u8, u8, u16) = (1, 9, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
-/// Room for one encoded event (URLs and titles are cut to fit).
+/// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
 pub const EVENT_MAX: usize = 4096;
+/// The tab of an event about no tab (1.8): downloads, the engine.
+pub const NO_TAB: u32 = u32::MAX;
+/// [`Event::Frame`]'s buffer for a page frame the engine composited straight into NEOWEB's surface rows (WB9b: given
+/// with `SURFACE` and a negative turn, the page's top row being −1 − turn); NEOWEB damages `dirty` there.
+pub const SURFACE_FRAME: u8 = 2;
+/// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
+const PART_HEAD: usize = 5;
+/// The longest event NEOWEB joins from parts (a bad engine can't make it hold more).
+pub const EVENT_TOTAL_MAX: usize = 256 * 1024;
 
 /// Message functions.
 pub mod func {
@@ -59,6 +91,9 @@ pub mod func {
     pub const FRAMES: i32 = 3;
     /// Completes the session's held NEXT_EVENT with `KErrCancel` (-3).
     pub const CANCEL: i32 = 4;
+    /// The direct video path (1.7): slot 0 NEOWEB's neoui surface chunk as a handle argument (an ordinary 0 stops
+    /// it), 1 the surface's width (pixels a row), 2 its rows, 3 the turn (0 none, 1 a quarter clockwise: landscape).
+    pub const SURFACE: i32 = 5;
 }
 
 /// A rectangle in page pixels.
@@ -191,6 +226,52 @@ pub enum Command {
     SiteInfo,
     /// Clear the shown page's site: its cookies and stored data (1.5).
     ClearSite,
+    /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party; `jit` the
+    /// JavaScript JIT switch (1.9: from the engine's next start).
+    Prefs {
+        js: bool,
+        cookies: u8,
+        jit: bool,
+    },
+    /// The shown page's media (1.6): `value` is the seek position in ms or the volume 0–100.
+    MediaOp {
+        op: MediaOp,
+        value: u32,
+    },
+    /// The surface holds [`Event::VideoFrame`] `seq`'s picture on screen: the engine may write the next (1.7).
+    VideoShown {
+        seq: u32,
+    },
+    /// The shown tab's session history: answered with [`Event::HistoryList`] (1.8).
+    HistoryList,
+    /// Go this many steps back (negative) or forward in the shown tab's history (1.8).
+    Go(i32),
+}
+
+/// What [`Command::MediaOp`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaOp {
+    Play = 0,
+    Pause = 1,
+    Seek = 2,
+    Volume = 3,
+    ExitFullscreen = 4,
+}
+
+/// The shown page's media element (the full-screen one, else the one playing or last played), [`Event::Media`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    /// the page's title and site
+    pub title: String,
+    pub domain: String,
+    pub pos_ms: u32,
+    /// 0 = live or not known yet
+    pub dur_ms: u32,
+    /// the end of the buffered range
+    pub buffered_ms: u32,
+    pub playing: bool,
+    /// 0–100 (0 when muted)
+    pub volume: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +349,7 @@ pub enum Load {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Load(Load),
-    /// Frame `seq` is in buffer `buffer` (0 or 1), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
+    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
     /// `dirty` changed since the previous frame.
     Frame {
         seq: u32,
@@ -296,7 +377,7 @@ pub enum Event {
         text: String,
         value: String,
     },
-    /// A `<select>` was tapped: its rows (cut to fit [`EVENT_MAX`]).
+    /// A `<select>` was tapped: its rows (cut at [`SELECT_MAX`] bytes; in parts past one event, 1.8).
     Select {
         id: u32,
         multiple: bool,
@@ -314,8 +395,10 @@ pub enum Event {
     ClipboardGet {
         id: u32,
     },
-    /// A form with a password was sent: NEOWEB offers Save password (br2-login-save) for the page's site.
+    /// A form with a password was sent: NEOWEB offers Save password (br2-login-save) for the page's site and answers
+    /// `id` with [`Command::Answer`] (1.6: `ok` saves it).
     Login {
+        id: u32,
         user: String,
     },
     /// A tab that isn't shown changed its address or title.
@@ -379,6 +462,23 @@ pub enum Event {
         valid_until: String,
         cookies: u32,
         error: String,
+    },
+    /// The page went full screen or left it (1.6).
+    Fullscreen {
+        on: bool,
+    },
+    /// The page's media changed (1.6): sent on play, pause, seek, volume, and about once a second while it plays.
+    Media(Media),
+    /// A picture is in NEOWEB's surface (1.7, [`func::SURFACE`]): show the whole surface, then [`Command::VideoShown`].
+    VideoFrame {
+        seq: u32,
+    },
+    /// The answer to [`Command::HistoryList`] (1.8): the tab's session history, oldest first, and the shown entry's
+    /// index (at most [`HISTORY_LIST_MAX`] entries, addresses cut at 1 KiB: the list is for showing, [`Command::Go`]
+    /// counts steps).
+    HistoryList {
+        current: u32,
+        urls: Vec<String>,
     },
 }
 
@@ -519,6 +619,12 @@ impl R<'_> {
 const COMMAND_STR_MAX: usize = 65536;
 /// Strings in events must leave room for the tag and length in [`EVENT_MAX`].
 const EVENT_STR_MAX: usize = EVENT_MAX - 8;
+/// Addresses in events (1.8: in parts past one event), as long as a command's.
+const EVENT_URL_MAX: usize = COMMAND_STR_MAX;
+/// A `<select>`'s rows in one event (1.8: in parts).
+pub const SELECT_MAX: usize = 64 * 1024;
+/// The entries of [`Event::HistoryList`].
+pub const HISTORY_LIST_MAX: usize = 100;
 
 impl Command {
     pub fn encode(&self) -> Vec<u8> {
@@ -572,6 +678,13 @@ impl Command {
             Command::AllowCert => w.u8(27),
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
+            Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
+            Command::Prefs { js, cookies, jit } => {
+                w.u8(31).u8(*js as u8).u8(*cookies).u8(*jit as u8)
+            }
+            Command::VideoShown { seq } => w.u8(32).u32(*seq),
+            Command::HistoryList => w.u8(33),
+            Command::Go(n) => w.u8(34).i32(*n),
         }
         .0
     }
@@ -665,6 +778,25 @@ impl Command {
             27 => Command::AllowCert,
             28 => Command::SiteInfo,
             29 => Command::ClearSite,
+            30 => Command::MediaOp {
+                op: match r.u8()? {
+                    0 => MediaOp::Play,
+                    1 => MediaOp::Pause,
+                    2 => MediaOp::Seek,
+                    3 => MediaOp::Volume,
+                    4 => MediaOp::ExitFullscreen,
+                    _ => return Err(BadMessage),
+                },
+                value: r.u32()?,
+            },
+            31 => Command::Prefs {
+                js: r.bool()?,
+                cookies: r.u8()?,
+                jit: r.bool()?,
+            },
+            32 => Command::VideoShown { seq: r.u32()? },
+            33 => Command::HistoryList,
+            34 => Command::Go(r.i32()?),
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -681,7 +813,7 @@ impl Command {
 }
 
 impl Event {
-    /// At most [`EVENT_MAX`] bytes.
+    /// The event's bytes: at most [`EVENT_TOTAL_MAX`], sent in [`parts`] (1.8).
     pub fn encode(&self) -> Vec<u8> {
         let w = W(Vec::new());
         match self {
@@ -702,7 +834,7 @@ impl Event {
                 .i32(dirty.y)
                 .i32(dirty.w)
                 .i32(dirty.h),
-            Event::Url(u) => w.u8(2).str(u, EVENT_STR_MAX),
+            Event::Url(u) => w.u8(2).str(u, EVENT_URL_MAX),
             Event::Title(t) => w.u8(3).str(t, EVENT_STR_MAX),
             Event::History { back, forward } => w.u8(4).u8(*back as u8).u8(*forward as u8),
             Event::Crashed(why) => w.u8(5).str(why, EVENT_STR_MAX),
@@ -737,8 +869,8 @@ impl Event {
                         .u8(it.selected as u8)
                         .str(&it.label, 256)
                         .0;
-                    // shortcut: a long list is cut to fit one event; page it if a real site needs more
-                    if head.0.len() + 4 + rows.len() + row.len() > EVENT_MAX {
+                    // shortcut: a list past SELECT_MAX is cut (about 2000 rows); none seen that long
+                    if rows.len() + row.len() > SELECT_MAX {
                         break;
                     }
                     rows.extend_from_slice(&row);
@@ -755,12 +887,10 @@ impl Event {
             } => w.u8(9).u32(*id).u8(*multiple as u8).str(accept, 1024),
             Event::ClipboardSet(t) => w.u8(10).str(t, EVENT_STR_MAX),
             Event::ClipboardGet { id } => w.u8(11).u32(*id),
-            Event::Login { user } => w.u8(12).str(user, 256),
-            Event::TabInfo { tab, url, title } => w
-                .u8(13)
-                .u32(*tab)
-                .str(url, EVENT_STR_MAX / 2)
-                .str(title, 512),
+            Event::Login { id, user } => w.u8(12).u32(*id).str(user, 256),
+            Event::TabInfo { tab, url, title } => {
+                w.u8(13).u32(*tab).str(url, EVENT_URL_MAX).str(title, 512)
+            }
             Event::Created { tab, opener } => w.u8(14).u32(*tab).u32(*opener),
             Event::Pressed {
                 kind,
@@ -771,7 +901,7 @@ impl Event {
                 .u8(15)
                 .u8(*kind as u8)
                 .str(title, 256)
-                .str(url, EVENT_STR_MAX / 2)
+                .str(url, EVENT_URL_MAX)
                 .i32(*y),
             Event::Selection { ends } => {
                 let mut w = w.u8(16).u32(ends.len().min(8) as u32);
@@ -832,6 +962,25 @@ impl Event {
                 .str(valid_until, 64)
                 .u32(*cookies)
                 .str(error, 512),
+            Event::Fullscreen { on } => w.u8(21).u8(*on as u8),
+            Event::Media(m) => w
+                .u8(22)
+                .str(&m.title, 512)
+                .str(&m.domain, 256)
+                .u32(m.pos_ms)
+                .u32(m.dur_ms)
+                .u32(m.buffered_ms)
+                .u8(m.playing as u8)
+                .u8(m.volume),
+            Event::VideoFrame { seq } => w.u8(23).u32(*seq),
+            Event::HistoryList { current, urls } => {
+                let n = urls.len().min(HISTORY_LIST_MAX);
+                let mut w = w.u8(24).u32(*current).u32(n as u32);
+                for u in &urls[..n] {
+                    w = w.str(u, 1024);
+                }
+                w
+            }
         }
         .0
     }
@@ -848,7 +997,7 @@ impl Event {
             1 => Event::Frame {
                 seq: r.u32()?,
                 buffer: match r.u8()? {
-                    b @ (0 | 1) => b,
+                    b @ (0 | 1 | SURFACE_FRAME) => b,
                     _ => return Err(BadMessage),
                 },
                 width: r.u32()?,
@@ -899,7 +1048,10 @@ impl Event {
             },
             10 => Event::ClipboardSet(r.str()?),
             11 => Event::ClipboardGet { id: r.u32()? },
-            12 => Event::Login { user: r.str()? },
+            12 => Event::Login {
+                id: r.u32()?,
+                user: r.str()?,
+            },
             13 => Event::TabInfo {
                 tab: r.u32()?,
                 url: r.str()?,
@@ -966,10 +1118,120 @@ impl Event {
                 cookies: r.u32()?,
                 error: r.str()?,
             },
+            21 => Event::Fullscreen { on: r.bool()? },
+            22 => Event::Media(Media {
+                title: r.str()?,
+                domain: r.str()?,
+                pos_ms: r.u32()?,
+                dur_ms: r.u32()?,
+                buffered_ms: r.u32()?,
+                playing: r.bool()?,
+                volume: r.u8()?,
+            }),
+            23 => Event::VideoFrame { seq: r.u32()? },
+            24 => Event::HistoryList {
+                current: r.u32()?,
+                urls: r.list(|r| r.str())?,
+            },
             _ => return Err(BadMessage),
         };
         r.end(e)
     }
+}
+
+/// `e`, about tab `tab` ([`NO_TAB`]: none), as NEXT_EVENT parts of at most [`EVENT_MAX`] bytes each (1.8).
+pub fn parts(tab: u32, e: &Event) -> Vec<Vec<u8>> {
+    let body = e.encode();
+    let room = EVENT_MAX - PART_HEAD;
+    let n = body.len().div_ceil(room).max(1);
+    (0..n)
+        .map(|i| {
+            let piece = &body[(i * room).min(body.len())..((i + 1) * room).min(body.len())];
+            let mut w = W(Vec::with_capacity(PART_HEAD + piece.len()))
+                .u32(tab)
+                .u8((i + 1 < n) as u8);
+            w.0.extend_from_slice(piece);
+            w.0
+        })
+        .collect()
+}
+
+/// Joins an event's NEXT_EVENT parts (1.8).
+#[derive(Debug, Default)]
+pub struct Joiner {
+    tab: u32,
+    body: Vec<u8>,
+}
+
+impl Joiner {
+    /// Takes one part: the event and its tab once its last part is in. A part of another tab before the last, or an
+    /// event past [`EVENT_TOTAL_MAX`], is malformed (and starts the next event afresh).
+    pub fn push(&mut self, part: &[u8]) -> Result<Option<(u32, Event)>, BadMessage> {
+        let mut r = R(part);
+        let (tab, more) = (r.u32()?, r.bool()?);
+        let first = self.body.is_empty();
+        if (!first && tab != self.tab) || self.body.len() + r.0.len() > EVENT_TOTAL_MAX {
+            self.body.clear();
+            return Err(BadMessage);
+        }
+        self.tab = tab;
+        self.body.extend_from_slice(r.0);
+        if more {
+            return Ok(None);
+        }
+        let body = core::mem::take(&mut self.body);
+        Event::decode(&body).map(|e| Some((tab, e)))
+    }
+}
+
+/// What NEOWEB does with an event about `tab` while `shown` is the tab it last showed ([`route`], 1.8).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Route {
+    Take,
+    /// a late event of another tab
+    Drop,
+    /// another tab's frame given back, or its control answered as cancelled
+    Answer(Command),
+}
+
+/// 1.8's rule: NEOWEB takes the events of the tab it showed last (`shown`; None: before the first), of no tab, and
+/// those about tabs by name (TabInfo, Created); a keyboard is always hidden. Another tab's frame goes back, its
+/// controls are cancelled (their pages wait for an answer), the rest is dropped.
+pub fn route(shown: Option<u32>, tab: u32, e: &Event) -> Route {
+    if tab == NO_TAB
+        || shown.is_none_or(|s| s == tab)
+        || matches!(
+            e,
+            Event::TabInfo { .. }
+                | Event::Created { .. }
+                | Event::Download { .. }
+                | Event::Crashed(_)
+                | Event::Keyboard { mode: 0 }
+        )
+    {
+        return Route::Take;
+    }
+    let none = String::new;
+    Route::Answer(match *e {
+        Event::Frame { seq, .. } => Command::FrameShown { seq },
+        Event::VideoFrame { seq } => Command::VideoShown { seq },
+        Event::Dialog { id, .. } | Event::Login { id, .. } => Command::Answer {
+            id,
+            ok: false,
+            text: none(),
+        },
+        Event::Select { id, .. } => Command::Choose {
+            id,
+            cancel: true,
+            picked: Vec::new(),
+        },
+        Event::FilePick { id, .. } => Command::Files {
+            id,
+            paths: Vec::new(),
+        },
+        Event::ClipboardGet { id } => Command::Clipboard { id, text: none() },
+        _ => return Route::Drop,
+    })
 }
 
 #[cfg(test)]
@@ -1057,6 +1319,27 @@ mod tests {
             Command::AllowCert,
             Command::SiteInfo,
             Command::ClearSite,
+            Command::Prefs {
+                js: false,
+                cookies: 1,
+                jit: false,
+            },
+            Command::Prefs {
+                js: true,
+                cookies: 0,
+                jit: true,
+            },
+            Command::MediaOp {
+                op: MediaOp::Seek,
+                value: 84_000,
+            },
+            Command::VideoShown { seq: 9 },
+            Command::HistoryList,
+            Command::Go(-3),
+            Command::MediaOp {
+                op: MediaOp::ExitFullscreen,
+                value: 0,
+            },
         ];
         for c in all {
             assert_eq!(Command::decode(&c.encode()), Ok(c));
@@ -1077,6 +1360,18 @@ mod tests {
                     y: 10,
                     w: 1080,
                     h: 200,
+                },
+            },
+            Event::Frame {
+                seq: 10,
+                buffer: SURFACE_FRAME,
+                width: 1080,
+                height: 1749,
+                dirty: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1080,
+                    h: 1749,
                 },
             },
             Event::Url("file:///c:/pages/a.html".to_string()),
@@ -1119,6 +1414,7 @@ mod tests {
             Event::ClipboardSet("text".to_string()),
             Event::ClipboardGet { id: 9 },
             Event::Login {
+                id: 3,
                 user: "ava@example.org".to_string(),
             },
             Event::TabInfo {
@@ -1168,6 +1464,24 @@ mod tests {
                 cookies: 3,
                 error: String::new(),
             },
+            Event::Fullscreen { on: true },
+            Event::VideoFrame { seq: 5 },
+            Event::HistoryList {
+                current: 1,
+                urls: vec![
+                    "https://en.wikipedia.org/wiki/Symbian".to_string(),
+                    "https://en.wikipedia.org/wiki/Nokia_N8".to_string(),
+                ],
+            },
+            Event::Media(Media {
+                title: "EKA2 boots on the Pixel 3a XL".to_string(),
+                domain: "video.example.org".to_string(),
+                pos_ms: 84_000,
+                dur_ms: 222_000,
+                buffered_ms: 137_640,
+                playing: true,
+                volume: 80,
+            }),
         ];
         for e in all {
             assert_eq!(Event::decode(&e.encode()), Ok(e));
@@ -1185,9 +1499,31 @@ mod tests {
         assert!(t.len() <= EVENT_STR_MAX && t.chars().all(|c| c == 'ж'));
     }
 
+    /// Every part of `e` fits one NEXT_EVENT, and the joiner gives back the event and its tab.
+    fn through_parts(tab: u32, e: &Event) -> (usize, u32, Event) {
+        let parts = parts(tab, e);
+        let mut j = Joiner::default();
+        let mut out = None;
+        for (i, p) in parts.iter().enumerate() {
+            assert!(p.len() <= EVENT_MAX);
+            let r = j.push(p).unwrap();
+            assert_eq!(r.is_some(), i + 1 == parts.len());
+            out = r;
+        }
+        let (t, e) = out.unwrap();
+        (parts.len(), t, e)
+    }
+
     #[test]
-    fn long_selects_and_dialogs_fit_one_event() {
-        let items = (0..500)
+    fn events_carry_their_tab_through_parts() {
+        let e = Event::Title("Test".to_string());
+        assert_eq!(through_parts(7, &e), (1, 7, e.clone()));
+        assert_eq!(through_parts(NO_TAB, &e), (1, NO_TAB, e));
+    }
+
+    #[test]
+    fn long_selects_and_links_go_in_parts() {
+        let items: Vec<SelectItem> = (0..500)
             .map(|i| SelectItem {
                 id: i,
                 label: alloc::format!("Option number {i}"),
@@ -1195,17 +1531,54 @@ mod tests {
                 selected: i == 0,
             })
             .collect();
-        let b = Event::Select {
+        let e = Event::Select {
             id: 1,
             multiple: false,
-            items,
+            items: items.clone(),
+        };
+        let (n, tab, back) = through_parts(3, &e);
+        assert!(n > 1);
+        assert_eq!((tab, back), (3, e));
+        let url = alloc::format!("https://example.org/?q={}", "ab".repeat(5000));
+        let e = Event::Pressed {
+            kind: PressKind::Link,
+            title: "a link".to_string(),
+            url: url.clone(),
+            y: 10,
+        };
+        let (n, _, back) = through_parts(ENGINE_TABS + 1, &e);
+        assert!(n > 2);
+        assert_eq!(back, e);
+        // a list past SELECT_MAX is cut, still whole rows
+        let many = (0..10_000)
+            .map(|i| SelectItem {
+                id: i,
+                label: alloc::format!("Option {i}"),
+                ..items[1].clone()
+            })
+            .collect();
+        let b = Event::Select {
+            id: 1,
+            multiple: true,
+            items: many,
         }
         .encode();
-        assert!(b.len() <= EVENT_MAX);
+        assert!(b.len() <= SELECT_MAX + 64);
         let Ok(Event::Select { items, .. }) = Event::decode(&b) else {
             panic!()
         };
-        assert!(items.len() > 50 && items[0].selected);
+        assert!(items.len() > 1000 && items.iter().enumerate().all(|(i, it)| it.id == i as u32));
+        // a long session history is cut to fit what NEOWEB joins
+        let e = Event::HistoryList {
+            current: 0,
+            urls: vec![url; 500],
+        };
+        let (_, _, back) = through_parts(3, &e);
+        let Event::HistoryList { urls, .. } = back else {
+            panic!()
+        };
+        assert!(urls.len() == HISTORY_LIST_MAX && urls[0].len() == 1024);
+        // a dialog still fits one event
         let b = Event::Dialog {
             id: 1,
             kind: DialogKind::Prompt,
@@ -1215,6 +1588,95 @@ mod tests {
         .encode();
         assert!(b.len() <= EVENT_MAX);
         assert!(Event::decode(&b).is_ok());
+    }
+
+    #[test]
+    fn bad_parts_are_rejected_and_the_next_event_starts_afresh() {
+        let long = Event::Url(alloc::format!("https://a.org/{}", "x".repeat(9000)));
+        let p = parts(2, &long);
+        let mut j = Joiner::default();
+        assert_eq!(j.push(&p[0]), Ok(None));
+        // a part of another tab in the middle
+        let other = parts(3, &long);
+        assert_eq!(j.push(&other[1]), Err(BadMessage));
+        assert_eq!(
+            j.push(&parts(4, &Event::Load(Load::Started))[0]),
+            Ok(Some((4, Event::Load(Load::Started))))
+        );
+        assert_eq!(j.push(&[1, 0, 0]), Err(BadMessage)); // a short head
+        // more than EVENT_TOTAL_MAX
+        let mut piece = vec![0u8; EVENT_MAX];
+        piece[4] = 1;
+        let mut r = Ok(None);
+        for _ in 0..=EVENT_TOTAL_MAX / (EVENT_MAX - PART_HEAD) {
+            r = j.push(&piece);
+            if r.is_err() {
+                break;
+            }
+        }
+        assert_eq!(r, Err(BadMessage));
+    }
+
+    #[test]
+    fn neoweb_takes_only_the_shown_tabs_events() {
+        let title = Event::Title("T".to_string());
+        assert_eq!(route(None, 5, &title), Route::Take);
+        assert_eq!(route(Some(5), 5, &title), Route::Take);
+        assert_eq!(route(Some(5), NO_TAB, &title), Route::Take);
+        assert_eq!(route(Some(5), 4, &title), Route::Drop);
+        assert_eq!(route(Some(5), 4, &Event::Load(Load::Started)), Route::Drop);
+        assert_eq!(route(Some(5), 4, &Event::Keyboard { mode: 1 }), Route::Drop);
+        assert_eq!(route(Some(5), 4, &Event::Keyboard { mode: 0 }), Route::Take);
+        let created = Event::Created {
+            tab: ENGINE_TABS + 1,
+            opener: 4,
+        };
+        assert_eq!(route(Some(5), ENGINE_TABS + 1, &created), Route::Take);
+        let frame = Event::Frame {
+            seq: 8,
+            buffer: 0,
+            width: 1,
+            height: 1,
+            dirty: Rect::default(),
+        };
+        assert_eq!(
+            route(Some(5), 4, &frame),
+            Route::Answer(Command::FrameShown { seq: 8 })
+        );
+        let select = Event::Select {
+            id: 2,
+            multiple: false,
+            items: vec![],
+        };
+        assert_eq!(
+            route(Some(5), 4, &select),
+            Route::Answer(Command::Choose {
+                id: 2,
+                cancel: true,
+                picked: vec![]
+            })
+        );
+        let dialog = Event::Dialog {
+            id: 3,
+            kind: DialogKind::Alert,
+            text: "hi".to_string(),
+            value: String::new(),
+        };
+        assert_eq!(
+            route(Some(5), 4, &dialog),
+            Route::Answer(Command::Answer {
+                id: 3,
+                ok: false,
+                text: String::new()
+            })
+        );
+        assert_eq!(
+            route(Some(5), 4, &Event::ClipboardGet { id: 6 }),
+            Route::Answer(Command::Clipboard {
+                id: 6,
+                text: String::new()
+            })
+        );
     }
 
     #[test]
@@ -1229,6 +1691,8 @@ mod tests {
         ); // buffer 2
         // not UTF-8
         assert_eq!(Event::decode(&[3, 2, 0, 0, 0, 0xff, 0xfe]), Err(BadMessage));
+        // MediaOp 5
+        assert_eq!(Command::decode(&[30, 5, 0, 0, 0, 0]), Err(BadMessage));
         // a huge count
         assert_eq!(
             Command::decode(&[13, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),

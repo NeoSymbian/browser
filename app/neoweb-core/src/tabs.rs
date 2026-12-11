@@ -172,6 +172,42 @@ impl Tabs {
     fn lru_rev(&self) -> Option<u32> {
         self.list.iter().max_by_key(|t| t.used).map(|t| t.id)
     }
+
+    /// The list kept across Quit (WB9c): `T url title`, least recently used first, the current tab last.
+    pub fn encode(&self) -> String {
+        let mut order: Vec<&Tab> = self.list.iter().collect();
+        order.sort_by_key(|t| (self.current == Some(t.id), t.used));
+        let mut out = String::new();
+        for t in order {
+            crate::library::line(&mut out, &["T", &t.url, &t.title]);
+        }
+        out
+    }
+
+    /// The tabs [`Tabs::encode`] kept, numbered afresh, with no page in the engine (each reloads when shown); the
+    /// last one is current.
+    pub fn decode(text: &str) -> Self {
+        let mut tabs = Self::default();
+        for r in crate::library::records(text) {
+            if let [k, url, title] = r.as_slice()
+                && k == "T"
+                && !url.is_empty()
+                && !tabs.full()
+            {
+                tabs.next_id += 1;
+                tabs.clock += 1;
+                tabs.list.push(Tab {
+                    id: tabs.next_id,
+                    url: url.clone(),
+                    title: title.clone(),
+                    used: tabs.clock,
+                    ..Tab::default()
+                });
+                tabs.current = Some(tabs.next_id);
+            }
+        }
+        tabs
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +263,38 @@ mod tests {
         assert_eq!(tabs.close(2).show, None); // not the current one
         assert_eq!(tabs.close(3).show, None);
         assert_eq!(tabs.current, None);
+    }
+
+    #[test]
+    fn the_list_survives_quit_with_the_current_tab() {
+        let mut tabs = Tabs::default();
+        tabs.open("https://a.org/");
+        tabs.open("https://b.org/\tx");
+        tabs.created(0x8000_0001, 2);
+        tabs.info(0x8000_0001, "https://c.org/", "C\nsite");
+        tabs.show(1);
+        let back = Tabs::decode(&tabs.encode());
+        let urls: Vec<&str> = back.list.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://b.org/\tx", "https://c.org/", "https://a.org/"]
+        );
+        assert_eq!(back.list[1].title, "C\nsite");
+        assert_eq!(back.current().unwrap().url, "https://a.org/");
+        assert!(
+            back.list
+                .iter()
+                .all(|t| !t.loaded && t.opener.is_none() && t.id < 0x8000_0000)
+        );
+        // showing a restored tab makes its page; a new one gets a fresh id
+        let mut back = back;
+        assert_eq!(
+            back.show(1).show,
+            Some((1, Some("https://b.org/\tx".into())))
+        );
+        assert_eq!(back.open("https://d.org/").unwrap().show.unwrap().0, 4);
+        assert!(Tabs::decode("").list.is_empty());
+        assert!(Tabs::decode("junk\nT\t\tno address\n").current.is_none());
     }
 
     #[test]

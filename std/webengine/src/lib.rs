@@ -10,6 +10,7 @@ unsafe extern "C" {
     pub(crate) fn cxxrt_heap_check();
 }
 
+mod logins;
 mod random;
 mod resources;
 mod serve;
@@ -33,7 +34,7 @@ use servo::{
 
 e32::main!(main);
 
-/// Interpreter-only JavaScript: the engine is built without the JIT (WB3).
+/// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on unless JIT_OFF is there (WB9b).
 const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("js_disable_jit", true),
     ("js_baseline_interpreter_enabled", false),
@@ -42,7 +43,7 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("js_native_regex_enabled", false),
     ("js_wasm_enabled", false),
     ("js_asmjs_enabled", false),
-    // rustls' bundled roots: there is no system certificate store
+    // rustls' webpki verifier: there is no platform verifier; its roots are ROOTS (or webpki's built-in ones)
     ("network_use_webpki_roots", true),
     // contenteditable: typing, Backspace and Enter in an editing host go through execCommand (browser WB5a)
     ("dom_exec_command_enabled", true),
@@ -50,10 +51,49 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("dom_indexeddb_enabled", true),
     // where a frame's time goes (fork/servo painter.rs), every 2 s on the debug log while painting (WB5b)
     ("paint_timing_log", true),
+    // the DOM features real sites need (WB8b, docs apps/browser/wb8-sites.md), off in Servo 0.8 by default. Left off:
+    // dom_web_animations_enabled (Element.animate returns an Animation without play/finished/onfinish, so sites that
+    // find animate() break where CSS transitions work) and layout_css_container_queries_enabled (Servo's
+    // query_container_size is todo!(): the first @container would abort the engine)
+    ("dom_intersection_observer_enabled", true),
+    ("dom_fontface_enabled", true),
+    ("viewport_meta_enabled", true),
+    ("dom_visual_viewport_enabled", true),
+    // parsed only: Servo lays a multicol element out as one column
+    ("layout_css_columns_enabled", true),
+    // Media Source Extensions (WB7b, the fork's MediaSource/SourceBuffer over std/media-neo's parsers): YouTube needs it
+    ("dom_media_source_enabled", true),
+    // CSS masks (WB8c): icons drawn as `background: currentColor` + `mask-image` were solid squares
+    ("layout_css_masking_enabled", true),
 ];
+
+/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on (Ion, wasm and
+/// asm.js stay off) unless this file is in the engine's private folder. The engine writes or deletes it when Settings'
+/// JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its next start.
+pub(crate) const JIT_OFF: &str = "C:/Private/e0007008/jit.off";
+#[cfg(feature = "jit")]
+const BASELINE_PREFS: &[(&str, bool)] = &[
+    ("js_disable_jit", false),
+    ("js_baseline_interpreter_enabled", true),
+    ("js_baseline_jit_enabled", true),
+    ("js_native_regex_enabled", true),
+];
+
+/// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
+/// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
+/// for serve.rs's DESKTOP_AGENT.
+const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
 
 /// The engine's private folder (its SID, 0xE0007008): profile, storage, caches.
 const CONFIG_DIR: &str = "C:/Private/e0007008/profile";
+
+/// The root certificates (WB8e): a PEM bundle, Mozilla's in the ROM (`data.txt`), the copy on C: first (where roots a
+/// user adds go). The fork takes a file as the whole root store; with neither, webpki's built-in roots. Files' certificate
+/// viewer opens the same file.
+const ROOTS: [&str; 2] = [
+    "C:/resource/neoweb/certs/roots.pem",
+    "Z:/resource/neoweb/certs/roots.pem",
+];
 
 /// Servo's log (the `log` crate) on the debug log: warnings and errors, or everything to `level` when NEOWEBE is
 /// started with `--log debug|info|trace`.
@@ -205,6 +245,16 @@ pub(crate) fn start_servo(
     for (name, value) in INTERPRETER_PREFS {
         prefs.set_value(name, PrefValue::Bool(*value));
     }
+    #[cfg(feature = "jit")]
+    if std::path::Path::new(JIT_OFF).exists() {
+        println!("neowebe: jit off (setting)");
+    } else {
+        for (name, value) in BASELINE_PREFS {
+            prefs.set_value(name, PrefValue::Bool(*value));
+        }
+        println!("neowebe: jit on (baseline)");
+    }
+    prefs.user_agent = MOBILE_AGENT.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
@@ -216,13 +266,37 @@ pub(crate) fn start_servo(
     let _ = std::env::set_current_dir(&config_dir);
     let opts = servo::Opts {
         config_dir: Some(config_dir),
+        certificate_path: ROOTS
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(|p| (*p).to_owned()),
+        // a page thread's panic crashes that page (the UI's "Page crashed"), not the whole engine
+        hard_fail: false,
         ..Default::default()
     };
+    // the media backend, before Servo is built (the fork's media-embedder feature installs none)
+    media_neo::install();
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(prefs)
         .event_loop_waker(Box::new(waker.clone()))
         .build();
+    // Servo's hook reports panics to the constellation without printing them: put them in the debug log first
+    let servo_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        println!("neowebe: panic in {}: {info}", thread.name().unwrap_or("?"));
+        servo_hook(info);
+    }));
+    // which thread calls exit() (P.I.P.S. runs atexit handlers there; the engine then dies "Killed <status>")
+    extern "C" fn at_exit() {
+        println!("neowebe: exit() on thread {}", std::thread::current().name().unwrap_or("?"));
+    }
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    // SAFETY: registers a plain function with the C library
+    unsafe { atexit(at_exit) };
     (servo, ctx)
 }
 

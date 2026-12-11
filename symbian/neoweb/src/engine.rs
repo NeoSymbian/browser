@@ -7,7 +7,9 @@ use e32::chunk::Chunk;
 use e32::ipc::{Session, TIpcArgs, TVersion};
 use e32::process::Process;
 use e32::sys::{self, TPtr8, TPtrC8, err};
-use neoweb_proto::{Command, EVENT_MAX, Event, FrameHeader, SERVER_NAME, VERSION, func};
+use neoweb_proto::{
+    Command, EVENT_MAX, Event, FrameHeader, Joiner, Route, SERVER_NAME, VERSION, func, route,
+};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 const KERR_CORRUPT: i32 = -20;
@@ -109,6 +111,7 @@ impl Engine {
         Watch {
             session: self.session.clone(),
             bytes: vec![0; EVENT_MAX],
+            join: Joiner::default(),
         }
     }
 
@@ -126,6 +129,19 @@ impl Engine {
         let mut args = TIpcArgs::new();
         args.desc8(0, &descriptor);
         self.session.send_receive(func::COMMAND, &args).map(|_| ())
+    }
+
+    /// WB7c's direct path ([`func::SURFACE`]): `Some((surface handle, width, rows, turn))` hands the engine NEOWEB's
+    /// neoui surface for the playing video to draw into; `None` takes it back.
+    pub fn surface(&self, target: Option<(i32, i32, i32, i32)>) -> Result<(), i32> {
+        let mut args = TIpcArgs::new();
+        if let Some((h, w, rows, turn)) = target {
+            args.handle(0, h).int(1, w).int(2, rows).int(3, turn);
+        } else {
+            args.int(1, 0);
+        }
+        e32::dprintln!("neoweb: -> Surface {:?}", target.map(|t| (t.1, t.2, t.3)));
+        self.session.send_receive(func::SURFACE, &args).map(|_| ())
     }
 
     /// Copy a published frame while its buffer is held. The caller returns it with FrameShown after installing the image.
@@ -173,6 +189,8 @@ impl Engine {
 pub struct Watch {
     session: Rc<Session>,
     bytes: Vec<u8>,
+    /// an event's parts so far (1.8)
+    join: Joiner,
 }
 
 // Dropping a pending e32 SendFuture waits for completion. Cancel on its session before dropping the future/descriptor.
@@ -187,7 +205,18 @@ impl Drop for Cancel<'_> {
 }
 
 impl Watch {
-    pub async fn next(mut self) -> (Self, Result<Event, i32>) {
+    /// The next event and its tab (1.8: joined from its parts).
+    pub async fn next(mut self) -> (Self, Result<TabEvent, i32>) {
+        loop {
+            match self.part().await {
+                Ok(None) => {}
+                Ok(Some(e)) => return (self, Ok(e)),
+                Err(e) => return (self, Err(e)),
+            }
+        }
+    }
+
+    async fn part(&mut self) -> Result<Option<(u32, Event)>, i32> {
         let mut descriptor = TPtr8::new(&mut self.bytes);
         let result = {
             let mut args = TIpcArgs::new();
@@ -203,17 +232,20 @@ impl Watch {
                 return Err(KERR_CORRUPT);
             }
             let bytes = self.bytes.get(..n as usize).ok_or(KERR_CORRUPT)?;
-            Event::decode(bytes).map_err(|_| KERR_CORRUPT)
+            self.join.push(bytes).map_err(|_| KERR_CORRUPT)
         });
-        if let Ok(e) = &event
+        if let Ok(Some((tab, e))) = &event
             && !matches!(e, Event::Frame { .. } | Event::Download { .. })
         {
             let s = alloc::format!("{:?}", e);
-            e32::dprintln!("neoweb: <- {}", &s[..s.floor_char_boundary(120)]);
+            e32::dprintln!("neoweb: <- {} {}", tab, &s[..s.floor_char_boundary(120)]);
         }
-        (self, event)
+        event
     }
 }
+
+/// An event and its tab (1.8).
+type TabEvent = (u32, Event);
 
 type Request<T> = core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = T>>>;
 
@@ -222,7 +254,9 @@ pub enum Connection {
     Starting(Request<Result<Engine, i32>>),
     Online {
         engine: Engine,
-        next: Request<(Watch, Result<Event, i32>)>,
+        next: Request<(Watch, Result<TabEvent, i32>)>,
+        /// the tab last opened or activated (1.8: only its events are taken)
+        shown: Option<u32>,
     },
     Offline,
 }
@@ -242,21 +276,54 @@ impl Connection {
             Self::Starting(start) => {
                 let engine = start.await?;
                 let next = alloc::boxed::Box::pin(engine.watch().next());
-                *self = Self::Online { engine, next };
+                *self = Self::Online {
+                    engine,
+                    next,
+                    shown: None,
+                };
                 Ok(Update::Connected)
             }
-            Self::Online { next, .. } => {
+            Self::Online {
+                engine,
+                next,
+                shown,
+            } => loop {
                 let (watch, event) = next.as_mut().await;
                 *next = alloc::boxed::Box::pin(watch.next());
-                event.map(Update::Event)
-            }
+                let (tab, event) = event?;
+                match route(*shown, tab, &event) {
+                    Route::Take => {
+                        if let Event::Created { tab, .. } = event {
+                            *shown = Some(tab); // the engine shows a page's new window at once
+                        }
+                        return Ok(Update::Event(event));
+                    }
+                    other => {
+                        let s = alloc::format!("{:?}", event);
+                        e32::dprintln!(
+                            "neoweb: drop tab {} (shown {:?}) {}",
+                            tab,
+                            shown,
+                            &s[..s.floor_char_boundary(80)]
+                        );
+                        if let Route::Answer(c) = other {
+                            engine.send(c)?;
+                        }
+                    }
+                }
+            },
             Self::Offline => core::future::pending().await,
         }
     }
 
     pub fn send(&mut self, command: Command) -> Result<(), i32> {
         match self {
-            Self::Online { engine, .. } => engine.send(command),
+            Self::Online { engine, shown, .. } => {
+                if let Command::Open { tab, .. } | Command::Activate { tab } = command {
+                    *shown = Some(tab);
+                }
+                engine.send(command)
+            }
             // a page to show: start the engine again (Connected reopens the current tab)
             Self::Offline
                 if matches!(
@@ -272,6 +339,13 @@ impl Connection {
             }
             // Connected sends the latest viewport and requested URL, including edits made during launch.
             Self::Offline | Self::Starting(_) => Ok(()),
+        }
+    }
+
+    pub fn surface(&self, target: Option<(i32, i32, i32, i32)>) -> Result<(), i32> {
+        match self {
+            Self::Online { engine, .. } => engine.surface(target),
+            _ => Err(err::KERR_SERVER_TERMINATED),
         }
     }
 

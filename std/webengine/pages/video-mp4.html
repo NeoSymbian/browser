@@ -1,0 +1,12 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html><head><meta charset="utf-8"><title>Video: MP4</title><style>body{font-family:sans-serif;margin:16px;font-size:20px} video{width:100%;background:#000} button{font-size:20px;margin:4px;padding:8px 12px} pre{font-size:15px;white-space:pre-wrap}</style></head>
+<body><h1>MP4: H.264 + AAC</h1>
+<video id="v" src="clip.mp4" loop playsinline></video>
+<script src="media.js"></script>
+<script>
+const v = document.getElementById("v");
+watch(v);
+types(v, ["video/mp4", "video/mp4; codecs=\"avc1.4d400d, mp4a.40.2\"", "video/mp4; codecs=\"avc1.640028\"",
+  "video/mp4; codecs=\"hvc1.1.6.L93.B0\"", "video/mp4; codecs=\"av01.0.05M.08\"", "audio/mpeg"]);
+</script></body></html>

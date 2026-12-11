@@ -17,6 +17,9 @@ pub struct Tab {
     pub loading: bool,
     /// the error page it shows (UI5), until its next load
     pub error: Option<Event>,
+    /// its session history and the shown entry (1.8's HistoryList)
+    pub history: Vec<String>,
+    pub at: usize,
 }
 
 #[derive(Default)]
@@ -37,6 +40,8 @@ impl Tabs {
             forward: false,
             loading: true,
             error: None,
+            history: Vec::new(),
+            at: 0,
         });
     }
 
@@ -104,8 +109,9 @@ impl Tabs {
         }
     }
 
-    /// `event` about `view`'s page for NEOWEB: as is for the shown tab, else as TabInfo (address and title only).
-    pub fn route(&mut self, view: &WebView, event: Event) -> Option<Event> {
+    /// `event` about `view`'s page for NEOWEB, with its tab (1.8): as is for the shown tab, else as TabInfo (address
+    /// and title only).
+    pub fn route(&mut self, view: &WebView, event: Event) -> Option<(u32, Event)> {
         let shown = self.shown;
         let t = self.of(view)?;
         match &event {
@@ -122,12 +128,15 @@ impl Tabs {
             _ => {}
         }
         if shown == Some(t.id) {
-            return Some(event);
+            return Some((t.id, event));
         }
-        matches!(event, Event::Url(_) | Event::Title(_)).then(|| Event::TabInfo {
-            tab: t.id,
-            url: t.url.clone(),
-            title: t.title.clone(),
+        matches!(event, Event::Url(_) | Event::Title(_)).then(|| {
+            let info = Event::TabInfo {
+                tab: t.id,
+                url: t.url.clone(),
+                title: t.title.clone(),
+            };
+            (t.id, info)
         })
     }
 }

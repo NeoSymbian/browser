@@ -9,6 +9,8 @@
 //! - [`controls`]: the page's controls (Back order, script dialogs, uploads; WB5a);
 //! - [`library`]: bookmarks, history, downloads and settings, and their saved text (UI4);
 //! - [`owner`]: the order of Settings' owner work on the browser's data (D4);
+//! - [`passwords`]: the password store's format, kept by the engine (B11, WB8e);
+//! - [`media`]: the full-screen video controls' numbers (`br2-video`, WB7c);
 //! - [`safety`]: certificates and network errors for the safety pages (UI5);
 //! - [`Engine`] / [`FakeEngine`]: the stand-in used by the host tests.
 #![no_std]
@@ -19,7 +21,9 @@ pub mod chrome;
 pub mod controls;
 pub mod input;
 pub mod library;
+pub mod media;
 pub mod owner;
+pub mod passwords;
 pub mod safety;
 pub mod start;
 pub mod tabs;
@@ -42,6 +46,9 @@ pub struct LiveTab {
     pub crashed: bool,
     /// the page didn't load: NEOWEB shows its certificate error or No connection page (UI5), until the next load
     pub error: Option<PageError>,
+    /// the page is full screen; its media (WB7c), until the next load
+    pub fullscreen: bool,
+    pub media: Option<neoweb_proto::Media>,
 }
 
 /// What [`Event::PageError`] said.
@@ -54,6 +61,16 @@ pub struct PageError {
 }
 
 impl LiveTab {
+    /// A tab being shown: its address and title, nothing of the tab shown before (no back or forward until the engine
+    /// says). The start page is no address: → on it goes forward to a page only when the tab has one.
+    pub fn of(url: &str, title: &str) -> Self {
+        Self {
+            url: if url == START { "" } else { url }.into(),
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
     /// Apply a protocol event to the tab. Frame pixels and controls are handled by the UI process.
     pub fn apply(&mut self, event: Event) {
         if self.crashed {
@@ -63,6 +80,9 @@ impl LiveTab {
             Event::Load(phase) => {
                 if phase == neoweb_proto::Load::Started {
                     self.error = None;
+                    // a page that leaves while full screen doesn't say so
+                    self.fullscreen = false;
+                    self.media = None;
                 }
                 self.loading.update(phase)
             }
@@ -87,6 +107,8 @@ impl LiveTab {
                     },
                 })
             }
+            Event::Fullscreen { on } => self.fullscreen = on,
+            Event::Media(m) => self.media = Some(m),
             Event::Title(title) => self.title = title,
             Event::Url(url) => self.url = url,
             Event::History { back, forward } => {
@@ -95,6 +117,8 @@ impl LiveTab {
             }
             Event::Crashed(_) => {
                 self.crashed = true;
+                self.fullscreen = false;
+                self.media = None;
                 self.loading.stop();
                 self.back = false;
                 self.forward = false;
@@ -195,6 +219,30 @@ impl Header {
     }
 }
 
+/// The site's name in an address, which its badge's letter and colour come from (B03: "wikipedia" for
+/// en.wikipedia.org, "bbc" for www.bbc.co.uk): the label before the last one, or before the last two under a country
+/// code with a generic second level ("co.uk"). An IP address, a one-label host or a local file is itself.
+pub fn site(url: &str) -> String {
+    let host = Header::of(url).domain;
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n < 2 || host.contains([':', '/']) || labels[n - 1].bytes().all(|b| b.is_ascii_digit()) {
+        return host;
+    }
+    // shortcut: a few generic second levels, not the public suffix list; take the list if a site shows a wrong letter
+    const SECOND: [&str; 9] = ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"];
+    let cc_second = n >= 3 && labels[n - 1].len() == 2 && SECOND.contains(&labels[n - 2]);
+    labels[n - if cc_second { 3 } else { 2 }].into()
+}
+
+/// A badge's letter: the first letter or digit of [`site`], upper case; None without one (the start page).
+pub fn site_letter(url: &str) -> Option<String> {
+    site(url)
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+}
+
 /// The count drawn inside the footer's Opened pages icon: "9+" past nine (`br2-footer-states`).
 pub fn count_label(pages: usize) -> String {
     if pages > 9 {
@@ -250,6 +298,29 @@ impl Engine for FakeEngine {
 mod tests {
     use super::*;
     use neoweb_proto::Load;
+
+    #[test]
+    fn a_badge_takes_the_sites_name_not_the_hosts_first_letter() {
+        let letter = |u| site_letter(u).unwrap_or_default();
+        assert_eq!(letter("https://en.wikipedia.org/wiki/Nokia"), "W");
+        assert_eq!(letter("https://www.bbc.com/news"), "B");
+        assert_eq!(letter("https://www.bbc.co.uk/news"), "B");
+        assert_eq!(letter("https://m.youtube.com/"), "Y");
+        assert_eq!(letter("https://www.bbc.de/"), "B");
+        assert_eq!(letter("https://github.com/NeoSymbian"), "G");
+        assert_eq!(site("https://de.wikipedia.org/"), "wikipedia");
+        assert_eq!(site("http://192.168.3.20:8080/"), "192.168.3.20:8080");
+        assert_eq!(site("http://localhost/"), "localhost");
+        assert_eq!(letter("file:///C:/data/a.html"), "F");
+        assert_eq!(site_letter(START), None);
+    }
+
+    #[test]
+    fn a_new_tab_offers_no_forward() {
+        let t = LiveTab::of(START, "");
+        assert!(t.url.is_empty() && !t.back && !t.forward);
+        assert_eq!(LiveTab::of("https://a.org/", "A").url, "https://a.org/");
+    }
 
     #[test]
     fn live_load_follows_engine_milestones() {
@@ -317,6 +388,23 @@ mod tests {
         assert!(tab.crashed && !tab.loading.active() && !tab.back && !tab.forward);
         assert_eq!(tab.url, "file:///c:/pages/a.html");
         assert_eq!(Header::of(&tab.url).security, Security::Local);
+    }
+
+    #[test]
+    fn media_ends_with_the_page() {
+        let mut tab = LiveTab::default();
+        tab.apply(Event::Fullscreen { on: true });
+        tab.apply(Event::Media(neoweb_proto::Media {
+            playing: true,
+            ..Default::default()
+        }));
+        assert!(tab.fullscreen && tab.media.as_ref().is_some_and(|m| m.playing));
+        tab.apply(Event::Load(Load::Started));
+        assert!(!tab.fullscreen && tab.media.is_none());
+        tab.apply(Event::Fullscreen { on: true });
+        tab.apply(Event::Media(Default::default()));
+        tab.apply(Event::Crashed("engine terminated".into()));
+        assert!(!tab.fullscreen && tab.media.is_none());
     }
 
     #[test]

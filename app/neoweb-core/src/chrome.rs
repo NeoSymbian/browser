@@ -55,6 +55,18 @@ impl ChromeScroll {
         changed
     }
 
+    /// A finger dragged the page `dy` dp (up is +: the content scrolls down). Servo reports no scroll offset, so the
+    /// offset is the drags' sum, never above the top: a fling after the finger lifts isn't counted, which only delays
+    /// a hide (the next drag down hides it; a drag up shows it whatever the true offset is). True if the chrome changed.
+    pub fn dragged(&mut self, dy: f32) -> bool {
+        self.scrolled((self.last + dy).max(0.0))
+    }
+
+    /// The offset last seen (dp).
+    pub fn offset(&self) -> f32 {
+        self.last
+    }
+
     /// Show it now (loading, editing, a dialog, after ← or →, a new page); scrolling starts afresh from `offset`.
     pub fn show(&mut self, offset: f32) {
         *self = Self {
@@ -142,6 +154,25 @@ mod tests {
         assert!(!c.shown());
         c.show(200.0);
         assert!(c.shown() && !c.scrolled(210.0) && c.shown());
+    }
+
+    #[test]
+    fn drags_sum_to_an_offset_that_stops_at_the_top() {
+        let mut c = ChromeScroll::default();
+        assert!(!c.dragged(30.0) && c.shown(), "30 dp from the top: near it");
+        assert!(c.dragged(30.0) && !c.shown(), "60 dp down: hidden");
+        c.dragged(-200.0);
+        assert!(
+            c.shown() && c.offset() == 0.0,
+            "dragged past the top: at 0, shown"
+        );
+        assert!(!c.dragged(-50.0) && c.offset() == 0.0);
+        c.dragged(100.0);
+        c.show(c.offset());
+        assert!(
+            c.shown() && !c.dragged(10.0) && c.shown(),
+            "after show a run starts afresh"
+        );
     }
 
     #[test]
