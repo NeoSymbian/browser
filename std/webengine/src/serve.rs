@@ -1011,6 +1011,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     if check_heap {
         println!("neowebe: heap checks on");
     }
+    // WB10b: the heap looked at every HEAP_CHECK, its line every HEAP_LINE
+    let (mut heap_at, mut line_at) = (std::time::Instant::now(), std::time::Instant::now());
     // Show tab `tab`, made with `url` if it has no page (a WebView is made with its URL: a load sent before the
     // constellation has made its browsing context is dropped).
     let open = |tab: u32, url: Option<url::Url>, size: PhysicalSize<u32>| {
@@ -1259,6 +1261,17 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             last_check = std::time::Instant::now();
             unsafe { crate::cxxrt_heap_check() };
         }
+        if heap_at.elapsed() >= HEAP_CHECK {
+            heap_at = std::time::Instant::now();
+            let line = line_at.elapsed() >= HEAP_LINE;
+            if line {
+                line_at = heap_at;
+            }
+            if let Some((used_mb, max_mb)) = heap(line) {
+                println!("neowebe: heap pressure {used_mb}/{max_mb} MB");
+                delegate.post(NO_TAB, Event::HeapPressure { used_mb, max_mb });
+            }
+        }
         if delegate.frame_ready.replace(false) {
             pending = true;
         }
@@ -1365,6 +1378,30 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     drop(servo);
     println!("neowebe: Servo shut down in {} ms", t0.elapsed().as_millis());
     Ok(())
+}
+
+/// How often the main loop looks at the heap (WB10b), and how often it prints its line.
+const HEAP_CHECK: Duration = Duration::from_secs(5);
+const HEAP_LINE: Duration = Duration::from_secs(30);
+
+/// The heap's line when `line`, and its pressure (1.10): (used MB, max MB) once past
+/// `neoweb_proto::HEAP_PRESSURE_PERCENT` of its maximum. The committed size and the maximum are cheap; the allocated
+/// bytes take a walk of the heap under its lock, done only for the line or once the committed part is past the mark.
+fn heap(line: bool) -> Option<(u32, u32)> {
+    let (mut committed, mut max) = (0i32, 0i32);
+    // SAFETY: cxxrt writes the two ints
+    unsafe { crate::cxxrt_heap_size(&mut committed, &mut max) };
+    let mark = max as u64 * neoweb_proto::HEAP_PRESSURE_PERCENT as u64 / 100;
+    if !line && (committed as u64) < mark {
+        return None;
+    }
+    // SAFETY: a plain call; the heap locks itself
+    let used = unsafe { crate::cxxrt_heap_used() };
+    let mb = |b: i32| (b as u32) >> 20;
+    if line {
+        println!("neowebe: heap {} MB used, {} MB committed (max {} MB)", mb(used), mb(committed), mb(max));
+    }
+    (used as u64 >= mark).then(|| (mb(used), mb(max)))
 }
 
 /// The page helper (helper.js): long-press, selection, find (WB5c).

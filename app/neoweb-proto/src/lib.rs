@@ -56,6 +56,10 @@
 //! - **The JIT switch (1.9, WB9b):** [`Command::Prefs`] also carries Settings' JavaScript JIT switch; the engine keeps
 //!   it as a file in its private folder and applies it from its next start (Servo takes JIT prefs only when built).
 //!
+//! - **Heap pressure (1.10, WB10b):** past [`HEAP_PRESSURE_PERCENT`] of its heap's maximum the engine sends
+//!   [`Event::HeapPressure`] (again while it stays there, at most every few seconds); NEOWEB evicts its least recently
+//!   used hidden tab that isn't playing sound with [`Command::Close`], and reloads it with [`Command::Open`] when shown.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -68,7 +72,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 9, 0);
+pub const VERSION: (u8, u8, u16) = (1, 10, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -80,6 +84,8 @@ pub const NO_TAB: u32 = u32::MAX;
 pub const SURFACE_FRAME: u8 = 2;
 /// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
 const PART_HEAD: usize = 5;
+/// The engine sends [`Event::HeapPressure`] when this share of its heap's maximum is allocated (1.10).
+pub const HEAP_PRESSURE_PERCENT: u32 = 75;
 /// The longest event NEOWEB joins from parts (a bad engine can't make it hold more).
 pub const EVENT_TOTAL_MAX: usize = 256 * 1024;
 
@@ -479,6 +485,12 @@ pub enum Event {
     HistoryList {
         current: u32,
         urls: Vec<String>,
+    },
+    /// The engine's heap is past [`HEAP_PRESSURE_PERCENT`] of its maximum (1.10): `used_mb` allocated of `max_mb`.
+    /// NEOWEB frees a hidden tab's page.
+    HeapPressure {
+        used_mb: u32,
+        max_mb: u32,
     },
 }
 
@@ -981,6 +993,7 @@ impl Event {
                 }
                 w
             }
+            Event::HeapPressure { used_mb, max_mb } => w.u8(25).u32(*used_mb).u32(*max_mb),
         }
         .0
     }
@@ -1132,6 +1145,10 @@ impl Event {
             24 => Event::HistoryList {
                 current: r.u32()?,
                 urls: r.list(|r| r.str())?,
+            },
+            25 => Event::HeapPressure {
+                used_mb: r.u32()?,
+                max_mb: r.u32()?,
             },
             _ => return Err(BadMessage),
         };
@@ -1466,6 +1483,10 @@ mod tests {
             },
             Event::Fullscreen { on: true },
             Event::VideoFrame { seq: 5 },
+            Event::HeapPressure {
+                used_mb: 433,
+                max_mb: 576,
+            },
             Event::HistoryList {
                 current: 1,
                 urls: vec![

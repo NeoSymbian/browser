@@ -229,15 +229,30 @@ int tcsetattr(int, int, const struct termios*) { errno = ENOTTY; return -1; }
 class RAllocator {
 public:
 	void Check() const; // walks the heap; panics (USER 47-ish heap panics) on a corrupt cell
+	int Size() const; // committed bytes
+	int MaxLength() const;
 };
 class User {
 public:
 	static int AllocLen(const void* aCell);
+	static int AllocSize(int& aTotalAllocSize); // walks the heap under its lock
 	static RAllocator& Allocator(); // the thread's heap (User::Heap() is an inline cast of it)
 };
 
 // Debug aid (neowebe --check-heap): check the whole process heap now, so a corruption panics near its cause
 extern "C" void cxxrt_heap_check() { User::Allocator().Check(); }
+
+// NEOWEBE's heap line and pressure (WB10b): committed bytes and the maximum (cheap), and the bytes allocated (a walk)
+extern "C" void cxxrt_heap_size(int* aCommitted, int* aMax) {
+	RAllocator& h = User::Allocator();
+	*aCommitted = h.Size();
+	*aMax = h.MaxLength();
+}
+extern "C" int cxxrt_heap_used() {
+	int total = 0;
+	User::AllocSize(total);
+	return total;
+}
 
 // malloc_usable_size (glibc's), which P.I.P.S. lacks: Servo's allocator and SpiderMonkey use it for memory reports
 extern "C" size_t malloc_usable_size(void* p) { return p ? size_t(User::AllocLen(p)) : 0; }

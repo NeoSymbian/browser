@@ -219,6 +219,9 @@ impl Model {
                         op: MediaOp::Pause,
                         value: 0,
                     });
+                    if let Some(o) = old {
+                        self.tabs.set_audio(o, false);
+                    }
                 }
                 self.apply_change(ui, c)
             }
@@ -227,9 +230,11 @@ impl Model {
     }
 
     /// The shown tab's last frame becomes its thumbnail. None while the engine draws the page into the surface: the
-    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10).
+    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10). Whether it plays sound is
+    /// kept too (heap pressure spares it).
     fn keep_thumb(&mut self) {
         let Some(cur) = self.tabs.current else { return };
+        self.tabs.set_audio(cur, self.playing());
         self.thumbs.retain(|(t, _)| *t != cur);
         if let Some(img) = self.frame.take()
             && self.page_rows.is_none()
@@ -935,6 +940,19 @@ impl Model {
                     self.lib.show(ui);
                 }
             }
+            // WB10b: free a hidden tab's page; it keeps its card and address and reloads when shown
+            Event::HeapPressure { used_mb, max_mb } => match self.tabs.evict() {
+                Some(tab) => {
+                    dprintln!(
+                        "neoweb: heap {}/{} MB: evicting tab {}",
+                        used_mb,
+                        max_mb,
+                        tab
+                    );
+                    self.out.push(Command::Close { tab });
+                }
+                None => dprintln!("neoweb: heap {}/{} MB: no tab to evict", used_mb, max_mb),
+            },
             Event::Created { tab, opener } => {
                 self.keep_thumb();
                 let c = self.tabs.created(tab, opener);
@@ -1918,7 +1936,8 @@ fn run() -> Result<(), i32> {
                             | Event::Created { .. }
                             | Event::Download { .. }
                             | Event::SiteInfo { .. }
-                            | Event::HistoryList { .. }),
+                            | Event::HistoryList { .. }
+                            | Event::HeapPressure { .. }),
                         ) => match m.control(&app, &ui, event) {
                             Some(answer) => connection.send(answer),
                             None => Ok(()),

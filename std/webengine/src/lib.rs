@@ -8,6 +8,10 @@
 unsafe extern "C" {
     /// cxxrt: User::Heap().Check(), panics on a corrupt heap
     pub(crate) fn cxxrt_heap_check();
+    /// cxxrt: the heap's committed bytes and maximum (cheap)
+    pub(crate) fn cxxrt_heap_size(committed: *mut i32, max: *mut i32);
+    /// cxxrt: the bytes allocated on the heap (walks it under its lock)
+    pub(crate) fn cxxrt_heap_used() -> i32;
 }
 
 mod logins;

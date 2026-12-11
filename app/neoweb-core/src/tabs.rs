@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Opened pages (browser/ui-screens.md UI2, B03; WB5c): at most [`OPEN_MAX`] tabs, of which [`LOADED_MAX`] keep their page in
 //! the engine; opening or showing one more evicts the least recently used (it reloads its address when shown
-//! again). A page's new window is a tab with its opener, which Back returns to.
+//! again). A page's new window is a tab with its opener, which Back returns to. The engine's heap pressure (WB10b)
+//! evicts one more: [`Tabs::evict`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -20,6 +21,8 @@ pub struct Tab {
     pub opener: Option<u32>,
     /// When it was last shown (a counter).
     pub used: u64,
+    /// It was playing sound when it was left: heap pressure never evicts it (WB10b).
+    pub audio: bool,
 }
 
 /// What the engine must do for a change of tabs.
@@ -142,6 +145,22 @@ impl Tabs {
         c
     }
 
+    /// Tab `id` plays sound (or stopped).
+    pub fn set_audio(&mut self, id: u32, on: bool) {
+        if let Some(t) = self.get_mut(id) {
+            t.audio = on;
+        }
+    }
+
+    /// Heap pressure (WB10b): the least recently used tab with a page that isn't shown and isn't playing sound loses
+    /// its page (to free with `Close`); its address, title and card stay and it reloads when shown. None: no such tab.
+    pub fn evict(&mut self) -> Option<u32> {
+        let cur = self.current;
+        let old = self.lru(|t| t.loaded && Some(t.id) != cur && !t.audio)?;
+        self.get_mut(old)?.loaded = false;
+        Some(old)
+    }
+
     /// The engine started again with no pages: every tab reloads when shown.
     pub fn forget_pages(&mut self) {
         for t in &mut self.list {
@@ -233,6 +252,31 @@ mod tests {
         assert_eq!(c.show, Some((2, Some("https://site2.org/".into()))));
         assert_eq!(c.free, vec![3]);
         // a loaded tab is just shown
+        assert_eq!(tabs.show(1).show, Some((1, None)));
+    }
+
+    #[test]
+    fn heap_pressure_evicts_the_oldest_hidden_silent_tab() {
+        let mut tabs = Tabs::default();
+        for i in 1..=4 {
+            tabs.open(&format!("https://site{i}.org/"));
+        }
+        tabs.show(1); // the oldest is tab 2 now; 1 is shown
+        tabs.set_audio(2, true);
+        assert_eq!(tabs.evict(), Some(3)); // 2 plays sound
+        assert!(!tabs.get(3).unwrap().loaded);
+        assert_eq!(tabs.evict(), Some(4));
+        assert_eq!(tabs.evict(), None); // 1 is shown, 2 plays, 3 and 4 have no page
+        tabs.set_audio(2, false);
+        assert_eq!(tabs.evict(), Some(2));
+        assert_eq!(tabs.current, Some(1));
+        assert!(tabs.get(1).unwrap().loaded);
+        // an evicted tab keeps its address and reloads it when shown
+        assert_eq!(
+            tabs.show(3).show,
+            Some((3, Some("https://site3.org/".into())))
+        );
+        assert!(tabs.get(3).unwrap().loaded);
         assert_eq!(tabs.show(1).show, Some((1, None)));
     }
 
