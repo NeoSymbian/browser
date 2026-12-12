@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! JSSHELL.EXE (docs browser/wb3-js.md, WB3): SpiderMonkey 153 (no Intl) through the mozjs crate on NeoSymbian; with
-//! the feature `jit` (WB8d) the Baseline Interpreter and Baseline JIT run, Ion stays off. `jsshell [--nojit]` runs the
-//! built-in suite (tests/*.js: language, async, GC stress; 4 runtimes on 4 threads;
-//! a clean out-of-memory on the GC heap and on the native heap) and prints `js <name> ... ok|FAILED`;
+//! the feature `jit` (WB8d) the Baseline Interpreter and Baseline JIT run; Ion only with `--ion` (WB10i).
+//! `jsshell [--nojit] [--ion]` runs the built-in suite (tests/*.js: language, async, Ion loops, WebAssembly without
+//! signals (WB10j), GC stress; 4 runtimes on 4 threads; a clean out-of-memory on the GC heap and on the native heap)
+//! and prints `js <name> ... ok|FAILED`;
 //! `jsshell FILE.js...` runs scripts; `jsshell -e CODE` one expression.
 
 use std::ffi::CStr;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use cxxrt as _;
@@ -32,6 +34,11 @@ const LANGUAGE: &[(&str, &str)] = &[
     ("async", include_str!("../tests/async.js")),
 ];
 const GC_STRESS: &str = include_str!("../tests/gc.js");
+/// Run once on the first runtime, after the language set (not on the 4 threads: wasm.js counts interrupts).
+const ENGINE: &[(&str, &str)] = &[
+    ("ion", include_str!("../tests/ion.js")),
+    ("wasm", include_str!("../tests/wasm.js")),
+];
 
 // ---- the job queue (promise reactions): SpiderMonkey keeps the microtasks; the embedder's JobQueue says when they
 // run. mozjs initialises self-hosting in Runtime::new, too late for UseInternalJobQueues, so the shell gives each
@@ -106,8 +113,17 @@ fn new_runtime(engine: Option<&JSEngine>, parent: Option<ParentRuntime>) -> Runt
     unsafe {
         let queue = mozjs::glue::CreateJobQueue(&JOB_QUEUE_TRAPS);
         SetJobQueue(rt.cx(), queue as *mut mozjs::jsapi::JobQueue);
+        assert!(JS_AddInterruptCallback(rt.cx(), Some(on_interrupt)));
     }
     rt
+}
+
+/// Interrupt callbacks run so far (all runtimes): the native `interrupts()`.
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn on_interrupt(_cx: *mut RawJSContext) -> bool {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    true // go on running
 }
 
 /// The text of `cx`'s pending exception (cleared), or why there is none.
@@ -166,6 +182,26 @@ unsafe extern "C" fn js_gc_chunks(cx: *mut RawJSContext, argc: u32, vp: *mut Val
     true
 }
 
+/// `requestInterrupt()`: the interrupt callback runs at the next interrupt check (a loop head, in wasm a trap).
+unsafe extern "C" fn js_request_interrupt(
+    cx: *mut RawJSContext,
+    argc: u32,
+    vp: *mut Value,
+) -> bool {
+    let cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    unsafe { JS_RequestInterruptCallback(&cx) };
+    args.rval().set(UndefinedValue());
+    true
+}
+
+unsafe extern "C" fn js_interrupts(_cx: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    args.rval()
+        .set(DoubleValue(f64::from(INTERRUPTS.load(Ordering::Relaxed))));
+    true
+}
+
 /// One global with the natives and the prelude: runs `script` in it, then the job queue; `check` (an expression)
 /// must then be true.
 fn run_script(
@@ -187,10 +223,12 @@ fn run_script(
     }
     let mut realm = AutoRealm::new_from_handle(cx, global.handle());
     let (global, cx) = realm.global_and_reborrow();
-    let natives: [(&CStr, mozjs::jsapi::JSNative, u32); 3] = [
+    let natives: [(&CStr, mozjs::jsapi::JSNative, u32); 5] = [
         (c"print", Some(js_print), 1),
         (c"gc", Some(js_gc), 0),
         (c"gcChunks", Some(js_gc_chunks), 0),
+        (c"requestInterrupt", Some(js_request_interrupt), 0),
+        (c"interrupts", Some(js_interrupts), 0),
     ];
     for (n, f, arity) in natives {
         if unsafe { JS_DefineFunction(cx, global, n.as_ptr(), f, arity, 0) }.is_null() {
@@ -293,9 +331,13 @@ fn oom(parent: ParentRuntime, max_bytes: u32, script: &'static str) -> Result<St
 }
 
 /// WB8d: the JIT tiers are process-wide options, set on the first runtime before any script runs. `--nojit` turns the
-/// Baseline Interpreter, the Baseline JIT and native regexps off, for timings against the interpreter in one EXE.
-fn jit_options(cx: &mut JSContext, nojit: bool) {
+/// Baseline Interpreter, the Baseline JIT and native regexps off, for timings against the interpreter in one EXE;
+/// `--ion` (WB10i) turns Ion on (off by default on Symbian, mozjs patch 0058).
+fn jit_options(cx: &mut JSContext, nojit: bool, ion: bool) {
     use mozjs::jsapi::JSJitCompilerOption::*;
+    if ion && !nojit {
+        unsafe { JS_SetGlobalJitCompilerOption(cx, JSJITCOMPILER_ION_ENABLE, 1) };
+    }
     if nojit {
         for opt in [
             JSJITCOMPILER_BASELINE_INTERPRETER_ENABLE,
@@ -320,11 +362,11 @@ fn jit_options(cx: &mut JSContext, nojit: bool) {
     );
 }
 
-fn suite(engine: &JSEngine, nojit: bool) -> i32 {
+fn suite(engine: &JSEngine, nojit: bool, ion: bool) -> i32 {
     let (mut ok, mut failed) = (0, 0);
     let mut rt = new_runtime(Some(engine), None);
-    jit_options(rt.cx(), nojit);
-    for (name, src) in LANGUAGE {
+    jit_options(rt.cx(), nojit, ion);
+    for (name, src) in LANGUAGE.iter().chain(ENGINE) {
         let check = (*name == "async").then_some("asyncDone");
         report(
             name,
@@ -399,14 +441,20 @@ fn main() -> i32 {
         }
     };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let nojit = args.first().is_some_and(|a| a == "--nojit");
-    if nojit {
+    let (mut nojit, mut ion) = (false, false);
+    while let Some(flag) = args.first() {
+        match flag.as_str() {
+            "--nojit" => nojit = true,
+            "--ion" => ion = true,
+            _ => break,
+        }
         args.remove(0);
     }
     match args.first().map(String::as_str) {
-        None => suite(&engine, nojit),
+        None => suite(&engine, nojit, ion),
         Some("-e") => {
             let mut rt = new_runtime(Some(&engine), None);
+            jit_options(rt.cx(), nojit, ion);
             let code = args[1..].join(" ");
             let r = run_script(
                 &mut rt,
@@ -421,6 +469,7 @@ fn main() -> i32 {
         }
         Some(_) => {
             let mut rt = new_runtime(Some(&engine), None);
+            jit_options(rt.cx(), nojit, ion);
             let (mut ok, mut failed) = (0, 0);
             for path in &args {
                 let r = std::fs::read_to_string(path)

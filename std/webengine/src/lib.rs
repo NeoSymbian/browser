@@ -67,9 +67,10 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("layout_css_masking_enabled", true),
 ];
 
-/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on (Ion, wasm and
-/// asm.js stay off) unless this file is in the engine's private folder. The engine writes or deletes it when Settings'
-/// JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its next start.
+/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on unless this file
+/// is in the engine's private folder (asm.js stays off; Ion and wasm: ION_ON, WASM_ON). The engine writes or deletes it
+/// when Settings' JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its
+/// next start.
 pub(crate) const JIT_OFF: &str = "C:/Private/e0007008/jit.off";
 #[cfg(feature = "jit")]
 const BASELINE_PREFS: &[(&str, bool)] = &[
@@ -78,6 +79,13 @@ const BASELINE_PREFS: &[(&str, bool)] = &[
     ("js_baseline_jit_enabled", true),
     ("js_native_regex_enabled", true),
 ];
+
+/// WB10i/WB10j: Ion and WebAssembly are off unless these files are in the engine's private folder (for A/B runs on
+/// the phone; no setting yet). Both need the JIT: they apply only when the Baseline tiers are on.
+#[cfg(feature = "jit")]
+const ION_ON: &str = "C:/Private/e0007008/ion.on";
+#[cfg(feature = "jit")]
+const WASM_ON: &str = "C:/Private/e0007008/wasm.on";
 
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
 /// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
@@ -252,7 +260,15 @@ pub(crate) fn start_servo(
         for (name, value) in BASELINE_PREFS {
             prefs.set_value(name, PrefValue::Bool(*value));
         }
-        println!("neowebe: jit on (baseline)");
+        let ion = std::path::Path::new(ION_ON).exists();
+        let wasm = std::path::Path::new(WASM_ON).exists();
+        prefs.set_value("js_ion_enabled", PrefValue::Bool(ion));
+        prefs.set_value("js_wasm_enabled", PrefValue::Bool(wasm));
+        println!(
+            "neowebe: jit on (baseline{}{})",
+            if ion { "+ion" } else { "" },
+            if wasm { "+wasm" } else { "" }
+        );
     }
     prefs.user_agent = MOBILE_AGENT.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
