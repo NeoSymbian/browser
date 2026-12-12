@@ -3622,6 +3622,7 @@ dependencies = [
  "neo-format-archive",
  "neo-format-media",
  "neoaudio",
+ "neovideo",
  "rust_h264",
  "servo-base",
  "servo-media",
@@ -3995,6 +3996,11 @@ version = "0.1.0"
 dependencies = [
  "e32",
 ]
+
+[[package]]
+name = "neovideo"
+version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/neohw?rev=ee4d38fc8e9a6a60dd789d029f4be0f430f36d12#ee4d38fc8e9a6a60dd789d029f4be0f430f36d12"
 
 [[package]]
 name = "neoweb-core"

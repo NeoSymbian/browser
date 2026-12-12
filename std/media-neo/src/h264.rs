@@ -24,8 +24,14 @@ fn threaded() -> bool {
     })
 }
 
-/// The track's decoder: threaded H.264 when switched on, else `neo-format-media`'s.
+/// The track's decoder: Venus (hardware) if VENUSD takes it, threaded H.264 when switched on, else
+/// `neo-format-media`'s.
 pub fn decoder(t: &Track) -> neo_format_media::Result<Box<dyn VideoDecode>> {
+    // WB10h: Venus first when VENUSD serves NeoVideo
+    #[cfg(target_os = "symbian")]
+    if let Some(d) = crate::venus::open(t) {
+        return Ok(d);
+    }
     if t.codec == Codec::H264 && threaded() {
         return Ok(Box::new(H264Mt::new(&t.config)?));
     }
