@@ -88,6 +88,13 @@ const BASELINE_PREFS: &[(&str, bool)] = &[
 /// for serve.rs's DESKTOP_AGENT.
 const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
 
+/// WB10d: hosts that get another user agent (the servo fork's pref `user_agent_overrides`, its requests and
+/// `navigator.userAgent`). Google's sign-in refuses browsers it doesn't know, so it sees a common mobile Chrome (Chrome's
+/// reduced form: Android 10, model "K"); if it still refuses, that is noted, not worked around (owner, WB10).
+/// shortcut: a fixed Chrome version, refresh it when Google calls it too old.
+const AGENT_OVERRIDES: &str = "accounts.google.com\tMozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/156.0.0.0 Mobile Safari/537.36";
+
 /// The engine's private folder (its SID, 0xE0007008): profile, storage, caches.
 const CONFIG_DIR: &str = "C:/Private/e0007008/profile";
 
@@ -259,6 +266,7 @@ pub(crate) fn start_servo(
         println!("neowebe: jit on (baseline)");
     }
     prefs.user_agent = MOBILE_AGENT.into();
+    prefs.user_agent_overrides = AGENT_OVERRIDES.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
