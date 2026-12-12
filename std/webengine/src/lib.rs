@@ -83,6 +83,39 @@ const BASELINE_PREFS: &[(&str, bool)] = &[
     ("js_native_regex_enabled", true),
 ];
 
+/// WB10f: Servo sizes its thread pools from `available_parallelism`, which this target lacks (std's unix fallback:
+/// "unsupported"), so each took `thread_pool_fallback_workers` (3) on our 8 cores. 6 gives tokio 6 workers (the
+/// connections' TLS and decompression) and the global pool (image decoding) and WebRender their maximum of 4.
+const THREAD_PREFS: &[(&str, i64)] = &[("thread_pool_fallback_workers", 6)];
+
+/// WB10f: `name=value` lines that override any of Servo's prefs at the engine's start (timing runs without a new
+/// build). In the engine's private folder: only the engine and AllFiles tools (fshell) can write it.
+const PREFS_FILE: &str = "C:/Private/e0007008/prefs.txt";
+
+fn file_prefs(prefs: &mut Preferences) {
+    let Ok(text) = std::fs::read_to_string(PREFS_FILE) else {
+        return;
+    };
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = PrefValue::from_booleanish_str(value.trim());
+        // set_value panics on an unknown name or a value of the wrong type
+        let set = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefs.set_value(name.trim(), value)
+        }));
+        println!(
+            "neowebe: pref {line}: {}",
+            if set.is_ok() { "set" } else { "refused" }
+        );
+    }
+}
+
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
 /// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
 /// for serve.rs's DESKTOP_AGENT.
@@ -265,6 +298,10 @@ pub(crate) fn start_servo(
         }
         println!("neowebe: jit on (baseline)");
     }
+    for (name, value) in THREAD_PREFS {
+        prefs.set_value(name, PrefValue::Int(*value));
+    }
+    file_prefs(&mut prefs);
     prefs.user_agent = MOBILE_AGENT.into();
     prefs.user_agent_overrides = AGENT_OVERRIDES.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
@@ -276,7 +313,7 @@ pub(crate) fn start_servo(
     // fork's storage::shared::sqlite_path), which P.I.P.S. resolves on the current drive: the launch drive (Z: for
     // a ROM NEOWEBE) until this makes it C:
     let _ = std::env::set_current_dir(&config_dir);
-    let opts = servo::Opts {
+    let mut opts = servo::Opts {
         config_dir: Some(config_dir),
         certificate_path: ROOTS
             .iter()
@@ -286,6 +323,10 @@ pub(crate) fn start_servo(
         hard_fail: false,
         ..Default::default()
     };
+    // WB10f: the script thread's events through the time profile hooks, for the `neowebe: phases` line's `thread`
+    // (two clock reads an event; there is no time profiler to send them to)
+    opts.debug
+        .toggle_option(servo::DiagnosticsLoggingOption::ProfileScriptEvents, true);
     // the media backend, before Servo is built (the fork's media-embedder feature installs none)
     media_neo::install();
     let servo = ServoBuilder::default()
