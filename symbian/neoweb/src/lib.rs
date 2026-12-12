@@ -383,6 +383,8 @@ impl Model {
                     let (title, url) = (self.live.title.clone(), self.live.url.clone());
                     self.note = Some(self.lib.toggle_shortcut(&title, &url));
                 }
+                // WB10k: the engine's reader script toggles the page's reading view
+                10 if self.showing_web => self.out.push(Command::Reader),
                 // the same setting as Settings' switch: saved, the Settings row follows
                 4 => {
                     let on = !self.lib.settings.desktop_site;
@@ -1046,9 +1048,18 @@ impl Model {
             return Some(Command::Files { id, paths });
         }
         let mut filter = controls::picker_filter(&accept, i == 0);
+        // WB10k: Files starts in the downloads folder, Memory card at the card's root (Photos where Files likes)
+        let start = if i == 0 {
+            String::new()
+        } else {
+            self.lib.upload_start(i == 2)
+        };
         // the shell's OPEN takes 256 bytes of argument: a longer filter would cancel the picker (review #11)
-        if filter.len() > ipc::ARG_MAX {
+        if filter.len() + 1 + start.len() > ipc::ARG_MAX {
             filter.clear();
+        }
+        if !start.is_empty() {
+            filter = alloc::format!("{filter}\n{start}");
         }
         let files = neoui_proto::open::files::KEY;
         match app.open(files, neoui_proto::open::files::PICK, &filter) {

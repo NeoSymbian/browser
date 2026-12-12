@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! NEOWEBE's downloads (browser WB5d): one thread each, HTTP(S) through ureq over the engine's rustls provider, into
-//! `C:/Data/Downloads/<name>.part`, renamed when complete. Pause stops the transfer and keeps the part; Resume asks
+//! `<folder>/<name>.part`, renamed when complete. The folder is `C:/Data/Downloads`, or the one Settings names (1.11,
+//! WB10k: the memory card's); a download keeps the folder it started in. Pause stops the transfer and keeps the part; Resume asks
 //! for the rest (`Range`); Cancel deletes the part. Progress goes to NEOWEB as `Event::Download` about 4 times a
 //! second.
 
@@ -22,6 +23,8 @@ pub type Post = Arc<dyn Fn(Event) + Send + Sync>;
 
 #[derive(Default)]
 pub struct Downloads {
+    /// where new downloads go ([`neoweb_proto::Command::Prefs`]; empty: [`DIR`])
+    pub dir: String,
     next: u32,
     running: HashMap<u32, Arc<Job>>,
 }
@@ -29,6 +32,7 @@ pub struct Downloads {
 struct Job {
     id: u32,
     url: String,
+    dir: String,
     name: String,
     want: AtomicU8,
     /// the thread is gone (paused, done, failed or cancelled): Resume starts another
@@ -43,13 +47,15 @@ impl Downloads {
             return;
         }
         self.next += 1;
-        let name = unique_name(&file_name(url));
+        let dir = if self.dir.is_empty() { DIR.to_string() } else { self.dir.clone() };
+        let name = unique_name(&dir, &file_name(url));
         // the part is created now, so a second download of the same name picks another (review #8)
-        let _ = std::fs::create_dir_all(DIR);
-        let _ = std::fs::OpenOptions::new().create_new(true).write(true).open(part(&name));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::OpenOptions::new().create_new(true).write(true).open(part(&dir, &name));
         let job = Arc::new(Job {
             id: self.next,
             url: url.into(),
+            dir,
             name,
             want: AtomicU8::new(RUN),
             idle: Mutex::new(false),
@@ -68,7 +74,7 @@ impl Downloads {
                 job.want.store(CANCEL, Ordering::Release);
                 if *job.idle.lock().unwrap() {
                     // paused: nothing runs to see it
-                    let _ = std::fs::remove_file(part(&job.name));
+                    let _ = std::fs::remove_file(job.part());
                     post(event(&job, 0, 0, DownloadState::Cancelled));
                 }
                 self.running.remove(&id);
@@ -86,8 +92,14 @@ impl Downloads {
     }
 }
 
-fn part(name: &str) -> String {
-    format!("{DIR}/{name}.part")
+fn part(dir: &str, name: &str) -> String {
+    format!("{dir}/{name}.part")
+}
+
+impl Job {
+    fn part(&self) -> String {
+        part(&self.dir, &self.name)
+    }
 }
 
 fn event(job: &Job, received: u64, total: u64, state: DownloadState) -> Event {
@@ -95,7 +107,7 @@ fn event(job: &Job, received: u64, total: u64, state: DownloadState) -> Event {
         id: job.id,
         name: job.name.clone(),
         url: job.url.clone(),
-        path: format!("{DIR}/{}", job.name),
+        path: format!("{}/{}", job.dir, job.name),
         received,
         total,
         state,
@@ -135,9 +147,9 @@ pub fn file_name(url: &str) -> String {
 }
 
 /// `name`, or `name (2)`… when a file (or a part) of that name is in the folder already.
-fn unique_name(name: &str) -> String {
+fn unique_name(dir: &str, name: &str) -> String {
     let taken = |n: &str| {
-        std::path::Path::new(&format!("{DIR}/{n}")).exists() || std::path::Path::new(&part(n)).exists()
+        std::path::Path::new(&format!("{dir}/{n}")).exists() || std::path::Path::new(&part(dir, n)).exists()
     };
     if !taken(name) {
         return name.into();
@@ -164,10 +176,10 @@ fn spawn(job: Arc<Job>, post: Post) {
                     DownloadState::Failed
                 }
             };
-            let have = std::fs::metadata(part(&job.name)).map_or(0, |m| m.len());
+            let have = std::fs::metadata(job.part()).map_or(0, |m| m.len());
             // a failed or paused download keeps its part, for Resume
             if state == DownloadState::Cancelled {
-                let _ = std::fs::remove_file(part(&job.name));
+                let _ = std::fs::remove_file(job.part());
             }
             *job.idle.lock().unwrap() = true;
             if state != DownloadState::Done {
@@ -177,8 +189,8 @@ fn spawn(job: Arc<Job>, post: Post) {
 }
 
 fn run(job: &Job, post: &Post) -> Result<DownloadState, String> {
-    std::fs::create_dir_all(DIR).map_err(|e| format!("{DIR}: {e}"))?;
-    let part_path = part(&job.name);
+    std::fs::create_dir_all(&job.dir).map_err(|e| format!("{}: {e}", job.dir))?;
+    let part_path = job.part();
     let have = std::fs::metadata(&part_path).map_or(0, |m| m.len());
     // P.I.P.S. sockets take no TCP_NODELAY or receive/send timeouts (ENOPROTOOPT, os error 42): ureq sets neither
     let agent = ureq::Agent::config_builder()
@@ -241,7 +253,7 @@ fn run(job: &Job, post: &Post) -> Result<DownloadState, String> {
     if total > 0 && received != total {
         return Err(format!("{received} of {total} bytes"));
     }
-    std::fs::rename(&part_path, format!("{DIR}/{}", job.name)).map_err(|e| e.to_string())?;
+    std::fs::rename(&part_path, format!("{}/{}", job.dir, job.name)).map_err(|e| e.to_string())?;
     post(event(job, received, received, DownloadState::Done));
     Ok(DownloadState::Done)
 }

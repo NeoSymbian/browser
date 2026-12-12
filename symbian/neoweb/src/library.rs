@@ -95,6 +95,8 @@ pub struct Library {
     pub shortcuts: Shortcuts,
     /// the files last uploaded, newest first (br2-upload's Recent files): full Symbian paths
     pub uploads: Vec<String>,
+    /// the memory card's drive letter, if there is one (looked for at start and with each engine start, WB10k)
+    pub card: Option<char>,
     /// engine download id -> the model's id
     ids: Vec<(u32, u32)>,
     /// the bookmark folder shown (None = the top level), the row long-pressed
@@ -126,6 +128,7 @@ impl Library {
             settings: Settings::decode(&load("settings.txt")),
             shortcuts: Shortcuts::decode(&load("shortcuts.txt")),
             uploads: load("uploads.txt").lines().map(String::from).collect(),
+            card: memory_card(),
             ..Library::default()
         }
     }
@@ -204,7 +207,8 @@ impl Library {
     }
 
     /// The commands for the engine that carry the settings (at start and after a restart).
-    pub fn engine_settings(&self) -> [Command; 3] {
+    pub fn engine_settings(&mut self) -> [Command; 3] {
+        self.card = memory_card();
         [
             Command::DesktopSite(self.settings.desktop_site),
             Command::Zoom(u32::from(self.settings.text_size)),
@@ -212,12 +216,22 @@ impl Library {
         ]
     }
 
-    /// The JavaScript switch, the cookie rule (1.6, WB8e) and the JIT switch (1.9, WB9b) for the engine.
+    /// The JavaScript switch, the cookie rule (1.6, WB8e), the JIT switch (1.9, WB9b) and the downloads folder (1.11,
+    /// WB10k) for the engine.
     fn prefs(&self) -> Command {
         Command::Prefs {
             js: self.settings.javascript,
             cookies: self.settings.cookies as u8,
             jit: self.settings.jit,
+            downloads: self.settings.downloads_dir(self.card),
+        }
+    }
+
+    /// Where the upload picker starts (the downloads folder, Symbian form), or the memory card's root (`card`).
+    pub fn upload_start(&self, card: bool) -> String {
+        match self.card {
+            Some(c) if card => format!("{c}:\\"),
+            _ => self.settings.downloads_dir(self.card).replace('/', "\\") + "\\",
         }
     }
 
@@ -315,6 +329,11 @@ impl Library {
         s.set_settings_jit(st.jit);
         s.set_settings_bg_media(st.background_media);
         s.set_settings_unsafe(st.allow_unsafe_certs);
+        s.set_settings_dl_card(st.downloads_to_card);
+        s.set_card(
+            self.card
+                .map_or("".into(), |c| format!("{c}:").as_str().into()),
+        );
     }
 
     /// The bookmark indices shown: the open folder's, or every match of a search.
@@ -491,6 +510,11 @@ impl Library {
             }
             // NEOWEB pauses a tab it leaves unless this is on (closing always stops: the servo fork)
             "set-bg-media" => self.settings.background_media = i != 0,
+            // WB10k: the phone or the memory card, for downloads started from now on
+            "set-dl-card" => {
+                self.settings.downloads_to_card = i != 0;
+                out.push(self.prefs());
+            }
             // B10: read by WB6's certificate errors
             "set-unsafe" => self.settings.allow_unsafe_certs = i != 0,
             _ => return Then::Nothing,
@@ -635,7 +659,26 @@ impl Library {
     }
 }
 
-/// Files shows a downloaded file (protocol 1.12 OPEN_FILE).
+/// The memory card's letter: the first removable drive with media in it (as Files' Browse finds it).
+fn memory_card() -> Option<char> {
+    let fs = Fs::connect().ok()?;
+    let list = fs.drives().ok()?;
+    let drives: Vec<(char, bool)> = (0..26)
+        .filter(|&i| list[i] != 0)
+        .filter_map(|i| {
+            let info = fs.drive(i as i32).ok()?;
+            fs.volume(i as i32).ok()?;
+            Some((
+                (b'A' + i as u8) as char,
+                info.drive_att & e32::fs::drive_att::REMOVABLE != 0,
+            ))
+        })
+        .collect();
+    neoweb_core::library::memory_card(&drives)
+}
+
+/// Files shows a downloaded file (protocol 1.12 OPEN_FILE on Files' page 0: its viewer, else its folder with the file
+/// selected; files WB10k).
 fn open_in_files(app: &App, path: &str) {
     let open = || -> Result<(), i32> {
         let mut fs = Fs::connect()?;

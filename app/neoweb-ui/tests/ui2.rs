@@ -107,7 +107,7 @@ fn ui2_boards() {
     assert!(!st.get_tabs_open());
     assert_eq!(kit.get_layers(), 0);
 
-    // br2-menu: the Options panel, 350 dp, Page (5 tiles) and Pages (4)
+    // br2-menu: the Options panel, 350 dp, Page (7 tiles: Reading view since WB10k) and Pages (4)
     s.ui.invoke_show_sheet(6);
     s.settle();
     let px = s.shoot_at("br2-menu", GESTURES);
@@ -133,9 +133,17 @@ fn ui2_boards() {
     );
     let (x, y) = tile(3, 575.0);
     s.tap(x, y); // Settings
+    s.ui.invoke_show_sheet(6);
+    s.settle();
+    let (x, y) = tile(6, 379.0);
+    s.tap(x, y); // Reading view
     assert_eq!(
         s.take_acts(),
-        [("option".to_string(), 1), ("option".to_string(), 8)]
+        [
+            ("option".to_string(), 1),
+            ("option".to_string(), 8),
+            ("option".to_string(), 10)
+        ]
     );
     st.set_desktop_site(false);
 

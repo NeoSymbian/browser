@@ -60,6 +60,10 @@
 //!   [`Event::HeapPressure`] (again while it stays there, at most every few seconds); NEOWEB evicts its least recently
 //!   used hidden tab that isn't playing sound with [`Command::Close`], and reloads it with [`Command::Open`] when shown.
 //!
+//! - **Downloads folder and reading view (1.11, WB10k):** [`Command::Prefs`] also names the folder downloads go to
+//!   (the phone's or the memory card's, Settings' Save downloads to); [`Command::Reader`] turns the shown page's
+//!   reading view on or off (a script the engine runs in the page: the article alone, restyled in place).
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -72,7 +76,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 10, 0);
+pub const VERSION: (u8, u8, u16) = (1, 11, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -233,11 +237,13 @@ pub enum Command {
     /// Clear the shown page's site: its cookies and stored data (1.5).
     ClearSite,
     /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party; `jit` the
-    /// JavaScript JIT switch (1.9: from the engine's next start).
+    /// JavaScript JIT switch (1.9: from the engine's next start); `downloads` the folder new downloads go to (1.11,
+    /// `C:/Data/Downloads` or the memory card's; empty: the engine's default).
     Prefs {
         js: bool,
         cookies: u8,
         jit: bool,
+        downloads: String,
     },
     /// The shown page's media (1.6): `value` is the seek position in ms or the volume 0–100.
     MediaOp {
@@ -252,6 +258,8 @@ pub enum Command {
     HistoryList,
     /// Go this many steps back (negative) or forward in the shown tab's history (1.8).
     Go(i32),
+    /// The shown page's reading view on, or off again (1.11).
+    Reader,
 }
 
 /// What [`Command::MediaOp`] does.
@@ -691,12 +699,21 @@ impl Command {
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
             Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
-            Command::Prefs { js, cookies, jit } => {
-                w.u8(31).u8(*js as u8).u8(*cookies).u8(*jit as u8)
-            }
+            Command::Prefs {
+                js,
+                cookies,
+                jit,
+                downloads,
+            } => w
+                .u8(31)
+                .u8(*js as u8)
+                .u8(*cookies)
+                .u8(*jit as u8)
+                .str(downloads, 1024),
             Command::VideoShown { seq } => w.u8(32).u32(*seq),
             Command::HistoryList => w.u8(33),
             Command::Go(n) => w.u8(34).i32(*n),
+            Command::Reader => w.u8(35),
         }
         .0
     }
@@ -805,10 +822,12 @@ impl Command {
                 js: r.bool()?,
                 cookies: r.u8()?,
                 jit: r.bool()?,
+                downloads: r.str()?,
             },
             32 => Command::VideoShown { seq: r.u32()? },
             33 => Command::HistoryList,
             34 => Command::Go(r.i32()?),
+            35 => Command::Reader,
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -1340,11 +1359,13 @@ mod tests {
                 js: false,
                 cookies: 1,
                 jit: false,
+                downloads: String::new(),
             },
             Command::Prefs {
                 js: true,
                 cookies: 0,
                 jit: true,
+                downloads: "E:/Downloads".to_string(),
             },
             Command::MediaOp {
                 op: MediaOp::Seek,
@@ -1353,6 +1374,7 @@ mod tests {
             Command::VideoShown { seq: 9 },
             Command::HistoryList,
             Command::Go(-3),
+            Command::Reader,
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,

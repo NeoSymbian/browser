@@ -74,6 +74,8 @@ fn ui3_boards() {
         },
     ];
     st.set_recent_files(ModelRc::from(Rc::new(VecModel::from(recent))));
+    // the board's phone has a memory card (WB10k: without one, Memory card isn't offered)
+    st.set_card("E:".into());
     s.ui.invoke_show_sheet(3);
     s.settle();
     s.shoot_at("br2-upload", GESTURES);
@@ -86,6 +88,11 @@ fn ui3_boards() {
         s.take_acts(),
         [("upload".to_string(), 1), ("upload".to_string(), 12)]
     );
+    s.ui.invoke_show_sheet(3);
+    s.draw_at(GESTURES);
+    s.tap(290.0, 679.0 - 12.0 - 3.0 * 56.0 - 28.0 - 6.0 - 36.0); // Memory card
+    assert_eq!(s.take_acts(), [("upload".to_string(), 2)]);
+    st.set_card("".into());
 
     // br2-login-save: Save is on (B11, WB9) and answers 2; Not now answers 1
     page(&s, 2, "github.com");

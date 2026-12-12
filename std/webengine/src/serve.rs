@@ -1110,8 +1110,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     delegate.downloads.borrow_mut().op(id, op, delegate.poster(NO_TAB))
                 }
                 // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6; the JIT switch from
-                // the engine's next start, 1.9 (its prefs are set in Servo's builder)
-                Command::Prefs { js, cookies, jit } => {
+                // the engine's next start, 1.9 (its prefs are set in Servo's builder); the downloads folder, 1.11
+                Command::Prefs { js, cookies, jit, downloads } => {
+                    delegate.downloads.borrow_mut().dir = downloads;
                     servo.set_preference("dom_scripting_enabled", PrefValue::Bool(js));
                     servo.set_preference(
                         "network_cookies_block_third_party",
@@ -1239,6 +1240,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                                 data.clear_site_data(&sites, StorageType::all());
                             }
                         }
+                        // reader.js (WB10k): run on demand, it toggles the page's reading view
+                        Command::Reader => view.evaluate_javascript(READER_SCRIPT, |_| {}),
                         Command::MediaOp { op: MediaOp::ExitFullscreen, .. } => view.exit_fullscreen(),
                         Command::MediaOp { op, value } => view.evaluate_javascript(
                             format!(
@@ -1417,6 +1420,9 @@ const HELPER_SCRIPT: &str = include_str!("helper.js");
 
 /// The media reporter (media.js): the page's media for full screen and the screen (WB7c).
 const MEDIA_SCRIPT: &str = include_str!("media.js");
+
+/// The reading view (reader.js, WB10k): not a user script, so pages that never use it don't pay for it.
+const READER_SCRIPT: &str = include_str!("reader.js");
 
 /// The user agent for Desktop site: a desktop Firefox's form, with Servo named.
 const DESKTOP_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Servo/0.8.0 Firefox/140.0";
