@@ -381,6 +381,8 @@ impl Delegate {
     /// A navigation asked of `view` (load, reload, back, forward): its load's start for the `neowebe: load` line.
     fn load_start(&self, view: &WebView) {
         self.load_started.borrow_mut().insert(view.id(), std::time::Instant::now());
+        // WB10f: the `neowebe: phases` line counts from here
+        servo::profile_traits::loadstats::reset();
     }
 
     fn shown(&self, view: &WebView) -> bool {
@@ -402,7 +404,10 @@ impl WebViewDelegate for Delegate {
         if matches!(status, LoadStatus::Started) {
             // a page that goes takes its editing host's focus with it (WB9c)
             self.controls.borrow_mut().editable = false;
-            started.entry(view.id()).or_insert_with(std::time::Instant::now);
+            started.entry(view.id()).or_insert_with(|| {
+                servo::profile_traits::loadstats::reset();
+                std::time::Instant::now()
+            });
         } else if let Some(t) = started.get(&view.id()) {
             let url = view.url().map(|u| u.to_string()).unwrap_or_default();
             let line = format!("neowebe: load {status:?} {} ms {url}", t.elapsed().as_millis());
@@ -410,6 +415,9 @@ impl WebViewDelegate for Delegate {
             println!("{}", &line[..line.floor_char_boundary(240)]);
             if matches!(load, Load::Complete) {
                 started.remove(&view.id());
+                // WB10f: where the load's time went (docs apps/browser/wb10-round.md)
+                let line = format!("neowebe: {}", servo::profile_traits::loadstats::summary());
+                println!("{}", &line[..line.floor_char_boundary(240)]);
             }
         }
         drop(started);
