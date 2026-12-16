@@ -22,7 +22,7 @@ mod types;
 mod venus;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use servo_base::generic_channel::GenericCallback;
@@ -38,6 +38,14 @@ use servo_media_player::video::VideoFrameRenderer;
 use servo_media_player::{Player, PlayerEvent, StreamType};
 use servo_media_streams::capture::MediaTrackConstraintSet;
 use servo_media_streams::device_monitor::MediaDeviceMonitor;
+
+/// The engine's paints so far: inline video hands WebRender a picture only once the last one was painted.
+pub(crate) static PAINTS: AtomicU32 = AtomicU32::new(0);
+
+/// The engine painted the page (after each `WebView::paint`).
+pub fn painted() {
+    PAINTS.fetch_add(1, Ordering::Relaxed);
+}
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStreamType};
 use servo_media_traits::{ClientContextId, MediaInstance};

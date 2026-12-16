@@ -3963,7 +3963,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "neo-format-archive"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/files?rev=f54ee6f82dbb5a87a6987276b4cc5cb6ee8f6573#f54ee6f82dbb5a87a6987276b4cc5cb6ee8f6573"
+source = "git+https://github.com/NeoSymbian/files?rev=e901c2c32806d222f69b7d98ca54ada9f6955594#e901c2c32806d222f69b7d98ca54ada9f6955594"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
@@ -3972,7 +3972,7 @@ dependencies = [
 [[package]]
 name = "neo-format-media"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/files?rev=f54ee6f82dbb5a87a6987276b4cc5cb6ee8f6573#f54ee6f82dbb5a87a6987276b4cc5cb6ee8f6573"
+source = "git+https://github.com/NeoSymbian/files?rev=e901c2c32806d222f69b7d98ca54ada9f6955594#e901c2c32806d222f69b7d98ca54ada9f6955594"
 dependencies = [
  "neo-format-archive",
  "opus-rs",

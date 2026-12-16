@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,6 +88,8 @@ pub(crate) struct Shared {
     mse: Arc<Mse>,
     feed: OnceLock<Arc<dyn Feed>>,
     starving: [AtomicBool; 2],
+    /// [`crate::PAINTS`] when the last inline picture went to WebRender
+    handed_at: AtomicU32,
 }
 
 impl Shared {
@@ -188,6 +190,7 @@ impl NeoPlayer {
             mse: Arc::new(Mse::default()),
             feed: OnceLock::new(),
             starving: [AtomicBool::new(false), AtomicBool::new(false)],
+            handed_at: AtomicU32::new(u32::MAX),
         });
         NeoPlayer {
             id,
@@ -696,7 +699,7 @@ fn video_thread(s: Arc<Shared>) {
         };
         // WB7c: the direct path ended (the controls came back, a pause): the page shows its last picture
         if let Some(f) = crate::surface::left_over() {
-            inline(&s, &f);
+            inline(&s, &f, true);
         }
         if g != epoch {
             (epoch, target) = (g, t);
@@ -772,7 +775,7 @@ fn video_thread(s: Arc<Shared>) {
             continue;
         }
         if preroll {
-            present(&s, frames.pop_front().unwrap(), &mut convert);
+            present(&s, frames.pop_front().unwrap(), &mut convert, true);
             (preroll, shown) = (false, Some(Instant::now()));
             s.ready(Kind::Video, epoch);
         } else if !playing {
@@ -792,10 +795,14 @@ fn video_thread(s: Arc<Shared>) {
                     continue;
                 }
                 Verdict::Show => {
-                    present(&s, frames.pop_front().unwrap(), &mut convert);
+                    if present(&s, frames.pop_front().unwrap(), &mut convert, false) {
+                        stats.shown(early);
+                    } else {
+                        dropped += 1;
+                        stats.dropped += 1;
+                    }
                     shown = Some(Instant::now());
                     late = false;
-                    stats.shown(early);
                 }
                 Verdict::Drop => {
                     frames.pop_front();
@@ -891,25 +898,38 @@ impl SyncStats {
 }
 
 /// The picture into NEOWEB's surface (WB7c's direct path, full screen: the converter's time counts), else to Servo's
-/// renderer (inline video).
-fn present(s: &Shared, f: video::Frame, convert: &mut Recent) {
+/// renderer (inline video); false when it wasn't shown.
+fn present(s: &Shared, f: video::Frame, convert: &mut Recent, force: bool) -> bool {
     let t0 = Instant::now();
     match crate::surface::draw(f) {
-        Ok(us) => convert.add(us),
+        Ok(us) => {
+            convert.add(us);
+            true
+        }
         Err(f) => {
-            inline(s, &f);
+            let handed = inline(s, &f, force);
             convert.add(t0.elapsed().as_micros() as i64);
+            handed
         }
     }
 }
 
-/// The picture to Servo's renderer (WebRender paints it in the page).
-fn inline(s: &Shared, f: &video::Frame) {
-    let Some(r) = &s.renderer else { return };
-    if let Some(v) = crate::frame::bgra(f) {
-        r.lock().unwrap().render(v);
-        s.send(PlayerEvent::VideoFrameUpdated);
+/// The picture to Servo's renderer (WebRender paints it in the page), unless the last one isn't painted yet (`force`:
+/// the first after a start or seek). Each is a copy WebRender keeps until a paint uploads it: software VP8 at 50 fps
+/// inline, painted twice a second, grew the heap 50 MB a second on the Pixel (WB10g).
+fn inline(s: &Shared, f: &video::Frame, force: bool) -> bool {
+    let Some(r) = &s.renderer else { return false };
+    let paints = crate::PAINTS.load(Ordering::Relaxed);
+    if !force && s.handed_at.load(Ordering::Relaxed) == paints {
+        return false;
     }
+    let Some(v) = crate::frame::bgra(f) else {
+        return false;
+    };
+    s.handed_at.store(paints, Ordering::Relaxed);
+    r.lock().unwrap().render(v);
+    s.send(PlayerEvent::VideoFrameUpdated);
+    true
 }
 
 /// The audio output and what has been written to it.

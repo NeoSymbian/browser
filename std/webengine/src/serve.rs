@@ -1319,6 +1319,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             let _ = ctx.dirty(); // only this paint's composite counts
             let t0 = std::time::Instant::now();
             webview.paint();
+            media_neo::painted();
             let t1 = std::time::Instant::now();
             check(&"after paint");
             // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
@@ -1381,6 +1382,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             pending = false;
             drained = std::time::Instant::now();
             webview.paint();
+            media_neo::painted();
             let _ = ctx.dirty();
         }
         drop(page_rows);
