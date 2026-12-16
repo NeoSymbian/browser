@@ -3994,6 +3994,8 @@ name = "neoget"
 version = "0.1.0"
 dependencies = [
  "e32",
+ "rustls",
+ "ureq",
 ]
 
 [[package]]

@@ -10,3 +10,6 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 e32.workspace = true
+# HTTP(S) like webengine's downloads: ureq over rustls's aws-lc-rs provider, webpki's roots
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
