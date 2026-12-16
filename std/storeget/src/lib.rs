@@ -22,7 +22,10 @@ use e32::sys::err::{
     KERR_ARGUMENT, KERR_CANCEL, KERR_GENERAL, KERR_IN_USE, KERR_NO_MEMORY, KERR_NOT_FOUND,
     KERR_NOT_SUPPORTED, KERR_OVERFLOW, KERR_PERMISSION_DENIED,
 };
-use storeget_ipc::{CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, ORIGIN, allowed, http_error, op};
+#[allow(dead_code)]
+// the whole contract is kept identical to the store copy, client-side items included
+mod ipc;
+use ipc::{CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, ORIGIN, allowed, http_error, op};
 
 #[cfg(target_os = "symbian")]
 e32::main!(main);
@@ -461,7 +464,7 @@ impl Service for StoreGet {
         if sid != CLIENT_SID {
             return Err(KERR_PERMISSION_DENIED);
         }
-        if v.major != storeget_ipc::VERSION.0 {
+        if v.major != ipc::VERSION.0 {
             return Err(KERR_NOT_SUPPORTED);
         }
         self.sessions += 1;
@@ -520,7 +523,7 @@ impl Service for StoreGet {
 
 pub fn main() -> i32 {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let server = match Server::create(storeget_ipc::NAME) {
+    let server = match Server::create(ipc::NAME) {
         Ok(s) => s,
         Err(e) => {
             println!("storeget: server: {e}");
