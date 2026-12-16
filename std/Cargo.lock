@@ -7371,6 +7371,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "storeget"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "cxxrt",
+ "e32",
+ "rustls",
+ "ureq",
+]
+
+[[package]]
 name = "strck"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
