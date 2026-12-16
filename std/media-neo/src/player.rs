@@ -668,6 +668,9 @@ fn demux(s: Arc<Shared>) {
     }
 }
 
+/// Pictures decoded ahead of the shown one at most.
+const LOOKAHEAD: usize = 4;
+
 fn video_thread(s: Arc<Shared>) {
     platform::pin(platform::VIDEO_CPU);
     let feed = s.feed.get().unwrap().clone();
@@ -703,50 +706,64 @@ fn video_thread(s: Arc<Shared>) {
             }
             (preroll, ended, skip_to_key, shown) = (true, false, false, None);
         }
+        // one step of the feed: a packet decoded (or skipped), the end, or nothing within `wait` (false)
+        macro_rules! feed_one {
+            ($wait:expr) => {
+                match feed.next(Kind::Video, epoch, $wait) {
+                    Next::Packet(c) => 'arm: {
+                        s.starving[0].store(false, Ordering::Relaxed);
+                        if skip_to_key && !c.p.key {
+                            break 'arm true;
+                        }
+                        skip_to_key = false;
+                        if late && c.track.codec == av::Codec::H264 && disposable(&c.p.data) {
+                            stats.skipped += 1;
+                            break 'arm true;
+                        }
+                        if dec.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &c.track)) {
+                            match crate::h264::decoder(&c.track) {
+                                Ok(d) => dec = Some((c.track.clone(), d)),
+                                Err(e) => {
+                                    s.error(format!(
+                                        "can't decode {}: {e:?}",
+                                        c.track.codec.name()
+                                    ));
+                                    ended = true;
+                                    s.set_done(Kind::Video, epoch);
+                                    break 'arm true;
+                                }
+                            }
+                        }
+                        let d = &mut dec.as_mut().unwrap().1;
+                        let _ = d.decode(&c.p, &mut out);
+                        frames.extend(out.drain(..));
+                        true
+                    }
+                    Next::End => {
+                        if let Some(d) = &mut dec {
+                            d.1.flush(&mut out);
+                            frames.extend(out.drain(..));
+                        }
+                        ended = true;
+                        s.starving[0].store(false, Ordering::Relaxed);
+                        if frames.is_empty() {
+                            s.set_done(Kind::Video, epoch);
+                        }
+                        true
+                    }
+                    Next::Wait => {
+                        s.starving[0].store(playing && frames.is_empty(), Ordering::Relaxed);
+                        false
+                    }
+                }
+            };
+        }
         let Some(f) = frames.front() else {
             if ended {
                 s.wait(Duration::from_millis(50));
                 continue;
             }
-            match feed.next(Kind::Video, epoch, Duration::from_millis(20)) {
-                Next::Packet(c) => {
-                    s.starving[0].store(false, Ordering::Relaxed);
-                    if skip_to_key && !c.p.key {
-                        continue;
-                    }
-                    skip_to_key = false;
-                    if late && c.track.codec == av::Codec::H264 && disposable(&c.p.data) {
-                        stats.skipped += 1;
-                        continue;
-                    }
-                    if dec.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &c.track)) {
-                        match crate::h264::decoder(&c.track) {
-                            Ok(d) => dec = Some((c.track.clone(), d)),
-                            Err(e) => {
-                                s.error(format!("can't decode {}: {e:?}", c.track.codec.name()));
-                                ended = true;
-                                s.set_done(Kind::Video, epoch);
-                                continue;
-                            }
-                        }
-                    }
-                    let d = &mut dec.as_mut().unwrap().1;
-                    let _ = d.decode(&c.p, &mut out);
-                    frames.extend(out.drain(..));
-                }
-                Next::End => {
-                    if let Some(d) = &mut dec {
-                        d.1.flush(&mut out);
-                        frames.extend(out.drain(..));
-                    }
-                    ended = true;
-                    s.starving[0].store(false, Ordering::Relaxed);
-                    if frames.is_empty() {
-                        s.set_done(Kind::Video, epoch);
-                    }
-                }
-                Next::Wait => s.starving[0].store(playing, Ordering::Relaxed),
-            }
+            feed_one!(Duration::from_millis(20));
             continue;
         };
         // decoded on the way from the key frame to a seek's target: never shown (bar the very last picture)
@@ -766,6 +783,11 @@ fn video_thread(s: Arc<Shared>) {
             let since = shown.map(|t| t.elapsed().as_micros() as i64);
             match clock::verdict(early, convert.high(), since) {
                 Verdict::Hold(us) => {
+                    // decode ahead while a picture waits for its time: a hardware decoder (Venus, WB10h) gives a
+                    // picture several packets after its own, and fed only when nothing waits it fell behind
+                    if !ended && frames.len() < LOOKAHEAD && feed_one!(Duration::ZERO) {
+                        continue;
+                    }
                     s.wait(Duration::from_micros(us.clamp(1_000, 20_000) as u64));
                     continue;
                 }
@@ -1076,7 +1098,9 @@ fn audio_thread(s: Arc<Shared>) {
 
 /// The position reported at the end of the stream: the duration when it is known (finite), never before the clock.
 fn end_position(clock: f64, duration: Option<f64>) -> f64 {
-    duration.filter(|d| d.is_finite()).map_or(clock, |d| d.max(clock))
+    duration
+        .filter(|d| d.is_finite())
+        .map_or(clock, |d| d.max(clock))
 }
 
 /// Position reports, the media boost, buffering and the end.

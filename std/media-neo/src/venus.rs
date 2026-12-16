@@ -37,8 +37,9 @@ struct Venus {
     /// the planes VENUSD writes into, kept between calls (Y is handed over with each picture)
     y: Vec<u8>,
     uv: Vec<u8>,
+    /// microseconds in PICTURE and in splitting CbCr, pictures
+    cost: (u64, u64, u32),
 }
-
 
 /// NeoVideo, starting VENUSD when it isn't running (it loads and boots Venus's firmware in about 1 s); Err(-1) when
 /// it doesn't come up.
@@ -91,6 +92,7 @@ impl Venus {
             soft: None,
             y: Vec::new(),
             uv: Vec::new(),
+            cost: (0, 0, 0),
         })
     }
 
@@ -116,7 +118,9 @@ impl Venus {
                 .des8(1, &mut yd)
                 .des8(2, &mut uvd)
                 .int(3, wait as i32);
+            let t0 = std::time::Instant::now();
             let r = self.s.send_receive(op::PICTURE, &a);
+            let ipc = t0.elapsed();
             let (ny, nuv) = (yd.len(), uvd.len());
             let p = Picture::from_bytes(&h);
             match (r, p) {
@@ -125,6 +129,18 @@ impl Venus {
                     let mut y = core::mem::take(&mut self.y);
                     y.truncate(ny);
                     out.push(frame(&p, y, &self.uv[..nuv]));
+                    // the cost of a picture here, per 60 (WB10h: 1080p must leave room for 30 fps)
+                    self.cost.0 += ipc.as_micros() as u64;
+                    self.cost.1 += (t0.elapsed() - ipc).as_micros() as u64;
+                    self.cost.2 += 1;
+                    if self.cost.2 == 60 {
+                        log::warn!(
+                            "media: Venus picture: ipc {} us, split {} us",
+                            self.cost.0 / 60,
+                            self.cost.1 / 60
+                        );
+                        self.cost = (0, 0, 0);
+                    }
                     return Ok(true);
                 }
                 (Ok(END), _) => return Err(END),
