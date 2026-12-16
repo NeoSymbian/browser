@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# NeoStore system packages (docs apps/store-system-apps.md, NS18): one table per exes.txt npk= key. build's
+# tools/npk_stamp.py adds code (HEAD's commit time) and the build number (commit count) for rust/npk.toml.
+
+# shortcut: NEOWEB only; NEOWEBE (the engine, 68 MB on C:) stays out until the store takes uploads over 64 MB
+[browser]
+version = "0.1"
+name = "Browser"
+caption = "The web, with Servo"
+group = "Apps"
