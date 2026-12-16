@@ -7365,6 +7365,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "storeget"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "cxxrt",
+ "e32",
+ "rustls",
+ "storeget-ipc",
+ "ureq",
+]
+
+[[package]]
+name = "storeget-ipc"
+version = "0.1.0"
+source = "git+https://github.com/NeoSymbian/store?rev=345697090631f7731e509d63d515bb0b1f344c70#345697090631f7731e509d63d515bb0b1f344c70"
+
+[[package]]
 name = "strck"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

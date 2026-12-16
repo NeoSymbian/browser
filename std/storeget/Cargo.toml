@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "storeget"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# STOREGET.EXE (docs apps/store.md NS14, "ST7 contracts"): NeoStore's HTTPS, grown from neoget
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+e32.workspace = true
+storeget-ipc = { git = "https://github.com/NeoSymbian/store", rev = "345697090631f7731e509d63d515bb0b1f344c70" }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# sha256 of the packages: the aws-lc rustls already builds
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+
+# pthread_rwlock_* (std's RwLock, used by rustls/ureq): P.I.P.S. libpthread has none; cxxrt's shims, as neoget. Only on
+# the device: cxxrt's C++ is built for it, so the host tests could not link it
+[target.'cfg(target_os = "symbian")'.dependencies]
+cxxrt = { path = "../cxxrt" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("symbian"))'] }
