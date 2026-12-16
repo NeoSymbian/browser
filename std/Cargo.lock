@@ -3767,7 +3767,7 @@ dependencies = [
 [[package]]
 name = "mozjs"
 version = "0.26.13"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "bindgen",
  "cc",
@@ -3781,7 +3781,7 @@ dependencies = [
 [[package]]
 name = "mozjs_collator_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "arraystring",
  "arrayvec",
@@ -3795,7 +3795,7 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_collator"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "displaydoc",
  "icu_locale",
@@ -3815,12 +3815,12 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_collator_data"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 
 [[package]]
 name = "mozjs_icu_collections"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "displaydoc",
  "icu_casemap",
@@ -3834,7 +3834,7 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_normalizer"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "displaydoc",
  "icu_properties",
@@ -3851,12 +3851,12 @@ dependencies = [
 [[package]]
 name = "mozjs_icu_normalizer_data"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 
 [[package]]
 name = "mozjs_locale_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "cbindgen",
  "icu_locale",
@@ -3865,7 +3865,7 @@ dependencies = [
 [[package]]
 name = "mozjs_normalizer_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "cbindgen",
  "encoding_rs",
@@ -3877,7 +3877,7 @@ dependencies = [
 [[package]]
 name = "mozjs_properties_glue"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "cbindgen",
  "icu_casemap",
@@ -3888,7 +3888,7 @@ dependencies = [
 [[package]]
 name = "mozjs_sys"
 version = "153.6.0-1"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "bindgen",
  "cc",
@@ -3910,7 +3910,7 @@ dependencies = [
 [[package]]
 name = "mozjs_unicode_bidi_ffi"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "cbindgen",
  "icu_properties",
@@ -3920,7 +3920,7 @@ dependencies = [
 [[package]]
 name = "mozjs_utf16_iter"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "mozjs_icu_collections",
 ]
@@ -3928,7 +3928,7 @@ dependencies = [
 [[package]]
 name = "mozjs_utf8_iter"
 version = "153.6.0"
-source = "git+https://github.com/NeoSymbian/mozjs?rev=34972a8f7ac27b3e0ba5a70dc4777548b807d790#34972a8f7ac27b3e0ba5a70dc4777548b807d790"
+source = "git+https://github.com/NeoSymbian/mozjs?rev=2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71#2dc8ed431c6fc88d5593e7845a7dfd4bda8aeb71"
 dependencies = [
  "mozjs_icu_collections",
 ]
