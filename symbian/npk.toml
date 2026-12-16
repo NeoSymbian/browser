@@ -7,4 +7,5 @@
 version = "0.1"
 name = "Browser"
 caption = "The web, with Servo"
+licence = "GPL-3.0-only"  # links Slint (this file is Apache-2.0)
 group = "Apps"
