@@ -87,7 +87,12 @@ const BASELINE_PREFS: &[(&str, bool)] = &[
 /// WB10f: Servo sizes its thread pools from `available_parallelism`, which this target lacks (std's unix fallback:
 /// "unsupported"), so each took `thread_pool_fallback_workers` (3) on our 8 cores. 6 gives tokio 6 workers (the
 /// connections' TLS and decompression) and the global pool (image decoding) and WebRender their maximum of 4.
-const THREAD_PREFS: &[(&str, i64)] = &[("thread_pool_fallback_workers", 6)];
+/// `session_history_max_length` 2 (default 20): a tab keeps the documents of two pages back alive, not twenty, so a
+/// long session doesn't slow down (Pixel soak: YouTube after four sites 17 s with 20, 8 s with 2); older pages reload.
+const THREAD_PREFS: &[(&str, i64)] = &[
+    ("thread_pool_fallback_workers", 6),
+    ("session_history_max_length", 2),
+];
 
 /// WB10f: `name=value` lines that override any of Servo's prefs at the engine's start (timing runs without a new
 /// build). In the engine's private folder: only the engine and AllFiles tools (fshell) can write it.

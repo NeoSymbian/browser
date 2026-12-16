@@ -13,7 +13,7 @@ e32.workspace = true
 cxxrt = { path = "../cxxrt" }
 # the NeoSymbian/mozjs fork (WB3 commit, mozjs#1 into branch neosymbian): mozjs 0.26.13 / mozjs_sys 153.6.0, Servo 0.8.0's; Intl since WB8a (ICU data file on Z:).
 # The feature `jit` (WB8d): Baseline Interpreter + Baseline JIT; `jsshell --ion` adds Ion (WB10i), `--nojit` turns them off.
-mozjs = { git = "https://github.com/NeoSymbian/mozjs", rev = "0ac1b8a6ec99d08cc1f8cf65fcb8956254efb7e5", default-features = false, features = ["libz-rs"] }
+mozjs = { git = "https://github.com/NeoSymbian/mozjs", rev = "050772fa5ad9e755ba1120c83e9784ec4c1411dd", default-features = false, features = ["libz-rs"] }
 
 [features]
 jit = ["mozjs/jit"]
