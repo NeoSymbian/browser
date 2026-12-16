@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! storeget-ipc 1.1, copied from NeoSymbian/store `crates/storeget-ipc` (store is a private repo, browser is public;
+//! storeget-ipc 1.2, copied from NeoSymbian/store `crates/storeget-ipc` (store is a private repo, browser is public;
 //! keep the two identical): how NEOSTORE.EXE (0xE0009001) talks to STOREGET (docs apps/store.md "ST7 contracts"; 1.1
-//! adds POST for ratings, ST8).
+//! adds POST for ratings, ST8; 1.2 POST_REPLY for app reports, ST21).
 
 /// The server's name (`RSessionBase::CreateSession`).
 pub const NAME: &str = "NeoStoreGet";
 /// Major, minor, build: a client with another major is refused.
-pub const VERSION: (u8, u8, u16) = (1, 1, 0);
+pub const VERSION: (u8, u8, u16) = (1, 2, 0);
 /// STOREGET's SID.
 pub const SID: u32 = 0xE000_9004;
 /// The only client STOREGET serves: NEOSTORE.
@@ -36,22 +36,28 @@ pub mod op {
     /// (1.1) 0: URL, one [`super::allowed_post`] takes. 1: the JSON body (desc8, at most [`super::MAX_POST`] bytes).
     /// Completes with 0 for a 2xx reply, else [`super::http_error`] or a network error.
     pub const POST: i32 = 5;
+    /// (1.2) POST with the reply's body: 0 and 1 as [`POST`]. 2: out reply (desc8). Completes with the reply's
+    /// length for a 2xx reply; with `KErrOverflow` (-9) when it is longer than slot 2 or [`super::MAX_REPLY`]; else
+    /// as [`POST`].
+    pub const POST_REPLY: i32 = 6;
 }
 
 /// The largest POST body (the server's own limit is 8 KiB).
 pub const MAX_POST: usize = 8 * 1024;
+/// The largest reply [`op::POST_REPLY`] hands back.
+pub const MAX_REPLY: usize = 4 * 1024;
 
-/// Is `url` one STOREGET will POST to? Only an app's rating: `ORIGIN` `v1/apps/<id>/rating`, with the id in the
-/// server's listing-id alphabet.
+/// Is `url` one STOREGET will POST to? Only an app's rating or (1.2) a report on it: `ORIGIN`
+/// `v1/apps/<id>/rating` or `v1/apps/<id>/reports`, with the id in the server's listing-id alphabet.
 #[must_use]
 pub fn allowed_post(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(ORIGIN) else {
         return false;
     };
-    match rest
-        .strip_prefix("v1/apps/")
-        .and_then(|r| r.strip_suffix("/rating"))
-    {
+    match rest.strip_prefix("v1/apps/").and_then(|r| {
+        r.strip_suffix("/rating")
+            .or_else(|| r.strip_suffix("/reports"))
+    }) {
         Some(id) => {
             !id.is_empty()
                 && id
@@ -114,9 +120,21 @@ mod tests {
     }
 
     #[test]
-    fn posts_only_ratings() {
+    fn posts_only_ratings_and_reports() {
         assert!(allowed_post(
             "https://store.neosymbian.org/v1/apps/neodebug/rating"
+        ));
+        assert!(allowed_post(
+            "https://store.neosymbian.org/v1/apps/neodebug/reports"
+        ));
+        assert!(!allowed_post(
+            "https://store.neosymbian.org/v1/apps/neodebug/report"
+        ));
+        assert!(!allowed_post(
+            "https://store.neosymbian.org/v1/apps/../reports"
+        ));
+        assert!(!allowed_post(
+            "https://store.neosymbian.org/v1/apps/a/b/reports"
         ));
         assert!(!allowed_post(
             "https://store.neosymbian.org/v1/apps/neodebug/reviews/ab/report"
