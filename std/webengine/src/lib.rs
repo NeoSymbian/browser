@@ -14,12 +14,12 @@ unsafe extern "C" {
     pub(crate) fn cxxrt_heap_used() -> i32;
 }
 
+mod downloads;
 mod logins;
 mod random;
 mod resources;
 mod serve;
 mod siteinfo;
-mod downloads;
 mod swgl;
 mod tabs;
 
@@ -132,7 +132,8 @@ const WASM_ON: &str = "C:/Private/e0007008/wasm.on";
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
 /// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
 /// for serve.rs's DESKTOP_AGENT.
-const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
+const MOBILE_AGENT: &str =
+    "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
 
 /// WB10d: hosts that get another user agent (the servo fork's pref `user_agent_overrides`, its requests and
 /// `navigator.userAgent`). Google's sign-in refuses browsers it doesn't know, so it sees a common mobile Chrome (Chrome's
@@ -364,7 +365,10 @@ pub(crate) fn start_servo(
     }));
     // which thread calls exit() (P.I.P.S. runs atexit handlers there; the engine then dies "Killed <status>")
     extern "C" fn at_exit() {
-        println!("neowebe: exit() on thread {}", std::thread::current().name().unwrap_or("?"));
+        println!(
+            "neowebe: exit() on thread {}",
+            std::thread::current().name().unwrap_or("?")
+        );
     }
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;

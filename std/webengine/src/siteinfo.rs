@@ -4,8 +4,8 @@
 //! that hands `TlsSecurityInfo` to the embedder (it reaches only devtools today).
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use neoweb_proto::Event;
 use rustls::pki_types::ServerName;

@@ -42,16 +42,29 @@ struct Job {
 impl Downloads {
     pub fn start(&mut self, url: &str, post: Post) {
         // at most 4 at once (review #7)
-        if self.running.values().filter(|j| !*j.idle.lock().unwrap()).count() >= 4 {
+        if self
+            .running
+            .values()
+            .filter(|j| !*j.idle.lock().unwrap())
+            .count()
+            >= 4
+        {
             println!("neowebe: download {url}: 4 running already");
             return;
         }
         self.next += 1;
-        let dir = if self.dir.is_empty() { DIR.to_string() } else { self.dir.clone() };
+        let dir = if self.dir.is_empty() {
+            DIR.to_string()
+        } else {
+            self.dir.clone()
+        };
         let name = unique_name(&dir, &file_name(url));
         // the part is created now, so a second download of the same name picks another (review #8)
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::OpenOptions::new().create_new(true).write(true).open(part(&dir, &name));
+        let _ = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(part(&dir, &name));
         let job = Arc::new(Job {
             id: self.next,
             url: url.into(),
@@ -137,7 +150,13 @@ pub fn file_name(url: &str) -> String {
     }
     let name: String = String::from_utf8_lossy(&bytes)
         .chars()
-        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     if name.is_empty() || name == "." || name == ".." {
         "download".into()
@@ -149,7 +168,8 @@ pub fn file_name(url: &str) -> String {
 /// `name`, or `name (2)`… when a file (or a part) of that name is in the folder already.
 fn unique_name(dir: &str, name: &str) -> String {
     let taken = |n: &str| {
-        std::path::Path::new(&format!("{dir}/{n}")).exists() || std::path::Path::new(&part(dir, n)).exists()
+        std::path::Path::new(&format!("{dir}/{n}")).exists()
+            || std::path::Path::new(&part(dir, n)).exists()
     };
     if !taken(name) {
         return name.into();
@@ -219,7 +239,11 @@ fn run(job: &Job, post: &Post) -> Result<DownloadState, String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let (mut received, total) = if resumed { (have, have + len) } else { (0, len) };
+    let (mut received, total) = if resumed {
+        (have, have + len)
+    } else {
+        (0, len)
+    };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -264,7 +288,10 @@ mod tests {
 
     #[test]
     fn names_from_urls() {
-        assert_eq!(file_name("https://a.org/docs/EKA2%20guide.pdf?x=1"), "EKA2 guide.pdf");
+        assert_eq!(
+            file_name("https://a.org/docs/EKA2%20guide.pdf?x=1"),
+            "EKA2 guide.pdf"
+        );
         assert_eq!(file_name("https://a.org/"), "download");
         assert_eq!(file_name("https://a.org/a%3Ab.txt"), "a_b.txt");
     }

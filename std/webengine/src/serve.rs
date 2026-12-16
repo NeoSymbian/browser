@@ -27,18 +27,18 @@ use e32::server::{Message, Server, Service};
 use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
-    Command, DialogKind, Event, FrameHeader, Load, MediaOp, NO_TAB, PageErrorKind, PressKind, Rect, SelectItem,
-    SelectOp, SURFACE_FRAME, TouchKind, func,
+    Command, DialogKind, Event, FrameHeader, Load, MediaOp, NO_TAB, PageErrorKind, PressKind, Rect,
+    SURFACE_FRAME, SelectItem, SelectOp, TouchKind, func,
 };
 use servo::{
-    AllowOrDenyRequest, ClipboardDelegate, CookieSource, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, Code, ConsoleLogLevel, CreateNewWebViewRequest, JSValue,
-    PrefValue, StorageType, DevicePoint, EmbedderControl, EmbedderControlId,
-    EventLoopWaker, FilePicker, ImeEvent, InputEvent, InputEventId, InputEventResult, InputMethodType, Key, KeyState,
-    KeyboardEvent, LoadStatus, Location, Modifiers, NamedKey, RenderingContext, SelectElement,
-    SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog, StringRequest, TouchEvent, TouchEventType, TouchId,
-    TouchPointerType, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
-    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    AllowOrDenyRequest, ClipboardDelegate, Code, ConsoleLogLevel, CookieSource,
+    CreateNewWebViewRequest, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker,
+    FilePicker, ImeEvent, InputEvent, InputEventId, InputEventResult, InputMethodType, JSValue,
+    Key, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction,
+    MouseButtonEvent, MouseMoveEvent, NamedKey, PrefValue, RenderingContext, SelectElement,
+    SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog, StorageType, StringRequest,
+    TouchEvent, TouchEventType, TouchId, TouchPointerType, UserContentManager, UserScript, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 
 use crate::Waker;
@@ -161,10 +161,15 @@ impl Engine {
             base: chunk.base().cast(),
             stride: w as usize,
             rows: rows as usize,
-            turn: if turn == 1 { media_neo::surface::Turn::Quarter } else { media_neo::surface::Turn::None },
+            turn: if turn == 1 {
+                media_neo::surface::Turn::Quarter
+            } else {
+                media_neo::surface::Turn::None
+            },
         };
         let to = (self.shared.clone(), NO_TAB);
-        let told: media_neo::surface::Told = Box::new(move |seq| post(&to, Event::VideoFrame { seq }));
+        let told: media_neo::surface::Told =
+            Box::new(move |seq| post(&to, Event::VideoFrame { seq }));
         media_neo::surface::set(Some((surface, Box::new(SendChunk(chunk)), told)));
         // the page stops painting: wake the loop so a pending paint sees it
         self.waker.wake();
@@ -346,7 +351,10 @@ fn page_error(view: &WebView, line: &str) -> Option<Event> {
     Some(Event::PageError {
         kind,
         reason,
-        host: view.url().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default(),
+        host: view
+            .url()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default(),
         issued_to: summary.issued_to,
         issued_by: summary.issued_by,
         valid_from: summary.valid_from,
@@ -380,7 +388,9 @@ impl Delegate {
 
     /// A navigation asked of `view` (load, reload, back, forward): its load's start for the `neowebe: load` line.
     fn load_start(&self, view: &WebView) {
-        self.load_started.borrow_mut().insert(view.id(), std::time::Instant::now());
+        self.load_started
+            .borrow_mut()
+            .insert(view.id(), std::time::Instant::now());
         // WB10f: the `neowebe: phases` line counts from here
         servo::profile_traits::loadstats::reset();
     }
@@ -410,7 +420,10 @@ impl WebViewDelegate for Delegate {
             });
         } else if let Some(t) = started.get(&view.id()) {
             let url = view.url().map(|u| u.to_string()).unwrap_or_default();
-            let line = format!("neowebe: load {status:?} {} ms {url}", t.elapsed().as_millis());
+            let line = format!(
+                "neowebe: load {status:?} {} ms {url}",
+                t.elapsed().as_millis()
+            );
             // the debug port takes under 256 bytes a line
             println!("{}", &line[..line.floor_char_boundary(240)]);
             if matches!(load, Load::Complete) {
@@ -477,7 +490,10 @@ impl WebViewDelegate for Delegate {
     fn notify_input_event_handled(&self, _: WebView, id: InputEventId, result: InputEventResult) {
         if TOUCH.get().1 == Some(id) {
             // bits: 1 prevented by script, 2 consumed, 4 not dispatched
-            println!("neowebe: drag's first move handled, result {:#x}", result.bits());
+            println!(
+                "neowebe: drag's first move handled, result {:#x}",
+                result.bits()
+            );
         }
     }
 
@@ -508,8 +524,12 @@ impl WebViewDelegate for Delegate {
             }
             EmbedderControl::SimpleDialog(d) => {
                 let (kind, text, value) = match &d {
-                    SimpleDialog::Alert(a) => (DialogKind::Alert, a.message().to_owned(), String::new()),
-                    SimpleDialog::Confirm(a) => (DialogKind::Confirm, a.message().to_owned(), String::new()),
+                    SimpleDialog::Alert(a) => {
+                        (DialogKind::Alert, a.message().to_owned(), String::new())
+                    }
+                    SimpleDialog::Confirm(a) => {
+                        (DialogKind::Confirm, a.message().to_owned(), String::new())
+                    }
                     SimpleDialog::Prompt(p) => (
                         DialogKind::Prompt,
                         p.message().to_owned(),
@@ -604,7 +624,11 @@ impl WebViewDelegate for Delegate {
         // an editing host's keyboard (WB9c): only right after a touch, as a field's needs the user's activation
         if let Some(on) = message.strip_prefix(EDIT_MARK) {
             let on = on == "1";
-            if on && !LAST_TAP.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            if on
+                && !LAST_TAP
+                    .get()
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
                 return;
             }
             let mut c = self.controls.borrow_mut();
@@ -621,7 +645,10 @@ impl WebViewDelegate for Delegate {
         // media.js (WB7c): the page's media for NEOWEB's controls and screen
         if let Some(rest) = message.strip_prefix(neoweb_core::media::MARK) {
             let title = view.page_title().unwrap_or_default();
-            let host = view.url().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            let host = view
+                .url()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
             if let Some(m) = neoweb_core::media::report(rest, &title, &host) {
                 self.page(&view, Event::Media(m));
             }
@@ -668,13 +695,19 @@ impl WebViewDelegate for Delegate {
     }
 
     fn request_unload(&self, view: WebView, request: AllowOrDenyRequest) {
-        let id = self.controls.borrow_mut().add(None, Pending::Unload(request));
-        self.post(self.tab(&view), Event::Dialog {
-            id,
-            kind: DialogKind::Unload,
-            text: "Leave this page? Changes you made may not be saved.".into(),
-            value: String::new(),
-        });
+        let id = self
+            .controls
+            .borrow_mut()
+            .add(None, Pending::Unload(request));
+        self.post(
+            self.tab(&view),
+            Event::Dialog {
+                id,
+                kind: DialogKind::Unload,
+                text: "Leave this page? Changes you made may not be saved.".into(),
+                value: String::new(),
+            },
+        );
     }
 }
 
@@ -821,7 +854,10 @@ impl Stats {
                 self.direct
             );
             if let Some((d, sum)) = self.last {
-                println!("neowebe: direct dirty {},{} {}x{}, rows sample {sum:08x}", d.x, d.y, d.w, d.h);
+                println!(
+                    "neowebe: direct dirty {},{} {}x{}, rows sample {sum:08x}",
+                    d.x, d.y, d.w, d.h
+                );
             }
             *self = Self::default();
         }
@@ -831,7 +867,9 @@ impl Stats {
 /// WB9b's check that NEOWEB sees what was composited: every 61st pixel of `h` rows `w` wide (`stride` apart), summed.
 /// NEOWEB's `rows_sample` is the same.
 fn rows_sample(px: &[u32], stride: usize, w: usize, h: usize) -> u32 {
-    (0..w * h).step_by(61).fold(0u32, |a, i| a.wrapping_add(px[i / w * stride + i % w]))
+    (0..w * h)
+        .step_by(61)
+        .fold(0u32, |a, i| a.wrapping_add(px[i / w * stride + i % w]))
 }
 
 /// The two frame buffers and NEOWEB's surface (WB9b): which frame (if any) NEOWEB still holds in each.
@@ -898,7 +936,9 @@ fn input(webview: &WebView, d: &Delegate, cmd: Command) {
             webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(delta, point)));
         }
         Command::Key { code, down: true } => key(webview, &d.controls, code),
-        Command::Text(t) => t.chars().for_each(|ch| key(webview, &d.controls, ch.into())),
+        Command::Text(t) => t
+            .chars()
+            .for_each(|ch| key(webview, &d.controls, ch.into())),
         Command::ImeDismissed => {
             let mut c = d.controls.borrow_mut();
             (c.ime, c.editable) = (None, false);
@@ -944,7 +984,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let waker = Waker::default();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     {
-        let (shared, waker, chunk_handle, page) = (shared.clone(), waker.clone(), chunk.handle(), page.clone());
+        let (shared, waker, chunk_handle, page) =
+            (shared.clone(), waker.clone(), chunk.handle(), page.clone());
         std::thread::Builder::new()
             .name("neoweb-ipc".into())
             .stack_size(64 * 1024)
@@ -1071,7 +1112,10 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         for cmd in cmds {
             let name = format!("{cmd:?}");
             // never slice inside a character (a command can carry any text)
-            check(&format_args!("before {}", &name[..name.floor_char_boundary(80)]));
+            check(&format_args!(
+                "before {}",
+                &name[..name.floor_char_boundary(80)]
+            ));
             let shown = delegate.tabs.borrow().shown;
             match cmd {
                 // 1.1's single page: tab 0 (a 1.2 NEOWEB opens tabs)
@@ -1088,9 +1132,10 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     pending = true;
                 }
                 Command::Close { tab } => delegate.tabs.borrow_mut().close(tab),
-                Command::Download { url } => {
-                    delegate.downloads.borrow_mut().start(&url, delegate.poster(NO_TAB))
-                }
+                Command::Download { url } => delegate
+                    .downloads
+                    .borrow_mut()
+                    .start(&url, delegate.poster(NO_TAB)),
                 Command::Zoom(p) => {
                     zoom.set(p.clamp(50, 300) as f32 / 100.0);
                     for t in &delegate.tabs.borrow().list {
@@ -1101,18 +1146,29 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     let data = servo.site_data_manager();
                     data.clear_cookies(None);
                     // an empty site list clears nothing: name every site that has data
-                    let sites: Vec<String> =
-                        data.site_data(StorageType::all()).iter().map(|s| s.name().to_owned()).collect();
+                    let sites: Vec<String> = data
+                        .site_data(StorageType::all())
+                        .iter()
+                        .map(|s| s.name().to_owned())
+                        .collect();
                     let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
                     data.clear_site_data(&sites, StorageType::all());
                     servo.network_manager().clear_cache();
                 }
                 Command::DownloadOp { id, op } => {
-                    delegate.downloads.borrow_mut().op(id, op, delegate.poster(NO_TAB))
+                    delegate
+                        .downloads
+                        .borrow_mut()
+                        .op(id, op, delegate.poster(NO_TAB))
                 }
                 // Settings' JavaScript switch (from the next load) and cookie rule (at once), 1.6; the JIT switch from
                 // the engine's next start, 1.9 (its prefs are set in Servo's builder); the downloads folder, 1.11
-                Command::Prefs { js, cookies, jit, downloads } => {
+                Command::Prefs {
+                    js,
+                    cookies,
+                    jit,
+                    downloads,
+                } => {
                     delegate.downloads.borrow_mut().dir = downloads;
                     servo.set_preference("dom_scripting_enabled", PrefValue::Bool(js));
                     servo.set_preference(
@@ -1130,7 +1186,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     }
                 }
                 Command::DesktopSite(on) => {
-                    let agent = if on { DESKTOP_AGENT.into() } else { mobile_agent.clone() };
+                    let agent = if on {
+                        DESKTOP_AGENT.into()
+                    } else {
+                        mobile_agent.clone()
+                    };
                     servo.set_preference("user_agent", PrefValue::Str(agent));
                 }
                 Command::Resize { w, h, dpr_milli } => {
@@ -1143,9 +1203,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                         if new != size {
                             t.view.resize(new);
                         }
-                        t.view.set_hidpi_scale_factor(Scale::new(delegate.dpr.get()));
+                        t.view
+                            .set_hidpi_scale_factor(Scale::new(delegate.dpr.get()));
                     }
-                    println!("neowebe: resize {}x{} dpr {}", new.width, new.height, delegate.dpr.get());
+                    println!(
+                        "neowebe: resize {}x{} dpr {}",
+                        new.width,
+                        new.height,
+                        delegate.dpr.get()
+                    );
                     if new != size && delegate.controls.borrow().ime.is_some() {
                         // shortcut: a fixed delay for the page's relayout; an engine hook if fields land off screen
                         reveal_at = Some(std::time::Instant::now() + Duration::from_millis(150));
@@ -1324,29 +1390,47 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             check(&"after paint");
             // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
             let shown_rect = into.and_then(|p| {
-                let (w, h) = (size.width.min(p.stride as u32), size.height.min(p.rows as u32));
-                let full = servo::DeviceIntRect::from_size(webrender::api::units::DeviceIntSize::new(w as i32, h as i32));
-                ctx.dirty().and_then(|d| d.intersection(&full)).map(|d| (p, w, h, d))
+                let (w, h) = (
+                    size.width.min(p.stride as u32),
+                    size.height.min(p.rows as u32),
+                );
+                let full = servo::DeviceIntRect::from_size(
+                    webrender::api::units::DeviceIntSize::new(w as i32, h as i32),
+                );
+                ctx.dirty()
+                    .and_then(|d| d.intersection(&full))
+                    .map(|d| (p, w, h, d))
             });
             if into.is_some() {
                 stats.add(t1 - t0, Duration::ZERO, shown_rect.is_some());
             }
             if let Some((p, w, h, d)) = shown_rect {
-                let dirty = Rect { x: d.min.x, y: d.min.y, w: d.width(), h: d.height() };
+                let dirty = Rect {
+                    x: d.min.x,
+                    y: d.min.y,
+                    w: d.width(),
+                    h: d.height(),
+                };
                 // SAFETY: the rows are mapped (kept) and held (the page lock) while the page path is on
                 let rows = unsafe {
-                    std::slice::from_raw_parts((p.base + p.top * p.stride * 4) as *const u32, p.stride * h as usize)
+                    std::slice::from_raw_parts(
+                        (p.base + p.top * p.stride * 4) as *const u32,
+                        p.stride * h as usize,
+                    )
                 };
                 stats.last = Some((dirty, rows_sample(rows, p.stride, w as usize, h as usize)));
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.surface = Some(buffers.seq);
-                delegate.post(delegate.tabs.borrow().shown.unwrap_or(NO_TAB), Event::Frame {
-                    seq: buffers.seq,
-                    buffer: SURFACE_FRAME,
-                    width: w,
-                    height: h,
-                    dirty,
-                });
+                delegate.post(
+                    delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
+                    Event::Frame {
+                        seq: buffers.seq,
+                        buffer: SURFACE_FRAME,
+                        width: w,
+                        height: h,
+                        dirty,
+                    },
+                );
             }
             // SAFETY: buffer i is inside the chunk (FrameHeader::layout), MAX_H rows of `stride` bytes, not held
             let dst = unsafe { chunk.base().add(header.offsets[i] as usize) };
@@ -1357,18 +1441,21 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 check(&"after copy");
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.held[i] = Some(buffers.seq);
-                delegate.post(delegate.tabs.borrow().shown.unwrap_or(NO_TAB), Event::Frame {
-                    seq: buffers.seq,
-                    buffer: i as u8,
-                    width: w,
-                    height: h,
-                    dirty: Rect {
-                        x: 0,
-                        y: 0,
-                        w: w as i32,
-                        h: h as i32,
+                delegate.post(
+                    delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
+                    Event::Frame {
+                        seq: buffers.seq,
+                        buffer: i as u8,
+                        width: w,
+                        height: h,
+                        dirty: Rect {
+                            x: 0,
+                            y: 0,
+                            w: w as i32,
+                            h: h as i32,
+                        },
                     },
-                });
+                );
             }
         }
         // WB10g: while the video draws directly the page isn't painted, but WebRender keeps building its frames and
@@ -1403,7 +1490,10 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     drop(user_content);
     drop(delegate);
     drop(servo);
-    println!("neowebe: Servo shut down in {} ms", t0.elapsed().as_millis());
+    println!(
+        "neowebe: Servo shut down in {} ms",
+        t0.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -1426,7 +1516,12 @@ fn heap(line: bool) -> Option<(u32, u32)> {
     let used = unsafe { crate::cxxrt_heap_used() };
     let mb = |b: i32| (b as u32) >> 20;
     if line {
-        println!("neowebe: heap {} MB used, {} MB committed (max {} MB)", mb(used), mb(committed), mb(max));
+        println!(
+            "neowebe: heap {} MB used, {} MB committed (max {} MB)",
+            mb(used),
+            mb(committed),
+            mb(max)
+        );
     }
     (used as u64 >= mark).then(|| (mb(used), mb(max)))
 }
@@ -1495,7 +1590,6 @@ fn post(to: &To, e: Event) {
     to.0.lock().unwrap().post(to.1, e);
 }
 
-
 /// The text selection's ends as points (page px): Servo 0.8's Range rectangles cover a whole text node (and, in one
 /// node, everything after it), so the engine keeps the points it selected with and reports those.
 #[derive(Clone, Copy, Default)]
@@ -1533,7 +1627,9 @@ fn defer_ms(ms: u64, f: impl FnOnce() + 'static) {
 fn run_deferred() {
     let now = std::time::Instant::now();
     let due: Vec<Deferred> = DEFER.with_borrow_mut(|d| {
-        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(d).into_iter().partition(|(at, _)| *at <= now);
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(d)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
         *d = later;
         due.into_iter().map(|(_, f)| f).collect()
     });
