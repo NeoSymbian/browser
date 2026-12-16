@@ -16,6 +16,7 @@ mod mse;
 mod platform;
 mod player;
 mod sink;
+mod stretch;
 pub mod surface;
 mod types;
 #[cfg(target_os = "symbian")]

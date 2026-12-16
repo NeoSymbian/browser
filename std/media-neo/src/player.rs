@@ -32,6 +32,7 @@ use crate::clock::{self, Clock, Recent, Verdict};
 use crate::feed::{Coded, Feed, Next, Queues, index};
 use crate::mse::Mse;
 use crate::platform;
+use crate::stretch::Stretch;
 
 /// Sound decoded ahead of the output.
 const AUDIO_AHEAD_US: u64 = 200_000;
@@ -420,8 +421,25 @@ impl Player for NeoPlayer {
     }
 
     fn set_playback_rate(&self, rate: f64) -> Result<(), PlayerError> {
-        // shortcut: plays at 1.0 whatever the rate (no time stretching); WB7 needs none
-        self.s.ctl().rate = rate;
+        // WB10l: the speed menu's range, with room; 0 and negative speeds are not played
+        if !(0.25..=4.0).contains(&rate) {
+            return Err(PlayerError::Backend(format!(
+                "playback rate {rate} not supported"
+            )));
+        }
+        {
+            let mut c = self.s.ctl();
+            if (c.rate - rate).abs() < 1e-3 {
+                return Ok(());
+            }
+            c.rate = rate;
+        }
+        self.s.clock.set_rate(rate);
+        // the sound already decoded and queued is at the old speed: start again from here (Servo asked for no seek,
+        // so it ignores the SeekDone)
+        if self.s.feed.get().is_some() {
+            self.seek(self.s.clock.now_us().max(0) as f64 / 1e6)?;
+        }
         Ok(())
     }
 
@@ -953,22 +971,25 @@ fn audio_thread(s: Arc<Shared>) {
     let mut no_out = false;
     let mut pending: VecDeque<i16> = VecDeque::new();
     let mut pcm = Vec::new();
+    // WB10l: another speed than 1, set at each seek (a speed change is one)
+    let mut stretch: Option<Stretch> = None;
     // (frames written when the anchor's first sample is played, its time)
     let mut anchor: Option<(u64, i64)> = None;
     let mut ended = false;
     // the output's count and when it last moved, at the end
     let mut stuck: Option<(u64, Instant)> = None;
     loop {
-        let (g, t, playing, volume) = {
+        let (g, t, playing, volume, speed) = {
             let c = s.ctl();
             if c.stopped {
                 return;
             }
-            (c.epoch, c.target_us, c.playing(), c.volume())
+            (c.epoch, c.target_us, c.playing(), c.volume(), c.rate)
         };
         if g != epoch {
             (epoch, target) = (g, t);
             pending.clear();
+            stretch = None;
             if let Some(d) = &mut dec {
                 d.1.reset();
             }
@@ -1059,7 +1080,14 @@ fn audio_thread(s: Arc<Shared>) {
                         anchor = Some((w, c.p.pts_us.max(target)));
                         s.ready(Kind::Audio, epoch);
                     }
-                    pending.extend(&pcm[skip..]);
+                    if speed == 1.0 {
+                        pending.extend(&pcm[skip..]);
+                    } else {
+                        let st = stretch.get_or_insert_with(|| Stretch::new(speed, rate, ch));
+                        let mut slow = Vec::new();
+                        st.push(&pcm[skip..], &mut slow);
+                        pending.extend(slow);
+                    }
                 }
                 Next::End => {
                     ended = true;
@@ -1093,7 +1121,10 @@ fn audio_thread(s: Arc<Shared>) {
         }
         let played = o.o.played();
         if let Some((w0, p0)) = anchor {
-            let us = (played as i64 - w0 as i64) * 1_000_000 / i64::from(o.rate) - o.o.latency_us();
+            // the output's frames are media time divided by the speed
+            let us = ((played as i64 - w0 as i64) * 1_000_000 / i64::from(o.rate)
+                - o.o.latency_us()) as f64;
+            let us = (us * stretch.as_ref().map_or(1.0, Stretch::speed)) as i64;
             s.clock.set_audio_master(true);
             s.clock.set(p0 + us.max(0), true);
         }

@@ -41,6 +41,8 @@ impl VideoFrameRenderer for Renderer {
         );
         *self.0.size.lock().unwrap() = (f.get_width(), f.get_height());
         self.0.frames.fetch_add(1, Ordering::Relaxed);
+        // the page is painted at once: the next picture may go (the inline path waits for a paint)
+        media_neo::painted();
     }
 }
 
@@ -237,6 +239,31 @@ fn play_progressive(name: &str, data: Vec<u8>) {
 #[test]
 fn progressive_mp4_h264_aac() {
     play_progressive("clip.mp4", page_clip("clip.mp4"));
+}
+
+/// WB10l: at 2× the position runs twice as fast, sound and pictures go on, and nothing goes back.
+#[test]
+fn plays_at_double_speed() {
+    let data = page_clip("clip.webm");
+    let r = rig();
+    element(&r, &data, None, |l| l.size.is_some(), 10);
+    {
+        let p = r.player.lock().unwrap();
+        p.play().unwrap();
+        p.set_playback_rate(2.0).unwrap();
+        assert_eq!(p.playback_rate(), 2.0);
+        assert!(p.set_playback_rate(0.0).is_err());
+    }
+    let log = element(&r, &data, None, |_| false, 1);
+    let last = *log.positions.last().unwrap();
+    assert!((1.5..3.0).contains(&last), "{:?}", log.positions);
+    assert!(
+        log.positions.windows(2).all(|w| w[0] <= w[1]),
+        "{:?}",
+        log.positions
+    );
+    assert!(frames(&r) > 15, "{} pictures", frames(&r));
+    assert!(r.seen.samples.load(Ordering::Relaxed) > 30_000, "no sound");
 }
 
 #[test]
