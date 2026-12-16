@@ -1003,6 +1003,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut pending = false;
     // WB7c: the direct path just ended: the page paints again, over the video left in NEOWEB's surface
     let mut was_direct = false;
+    let mut drained = std::time::Instant::now();
     // WB9b: the surface rows the last frame went into (a change paints a whole frame there)
     let mut last_page: Option<PageSurface> = None;
     let mut stats = Stats::default();
@@ -1368,6 +1369,19 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     },
                 });
             }
+        }
+        // WB10g: while the video draws directly the page isn't painted, but WebRender keeps building its frames and
+        // their results queue until a render takes them (YouTube full screen, whose controls change every frame, grew
+        // the heap 150 MB a minute on the Pixel): render once a second, shown to no one
+        if pending
+            && direct
+            && drained.elapsed() >= Duration::from_secs(1)
+            && let Some(webview) = &view
+        {
+            pending = false;
+            drained = std::time::Instant::now();
+            webview.paint();
+            let _ = ctx.dirty();
         }
         drop(page_rows);
         stats.report();
