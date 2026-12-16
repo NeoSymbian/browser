@@ -9,5 +9,6 @@ JSSHELL.EXE    0xE0007006  libjsshell.a       stack=0x800000 heap=0x8000000 libs
 NEOGET.EXE     0xE0007009  libneoget.a        stack=0x100000 heap=0x1000000 libs=libc,libpthread,libm
 # The engine (docs apps/browser/wb4-servo.md) on C:, where an EXE gets only the capabilities named: sockets
 # (NetworkServices) and the media boost, HAL ENeoHalCpuBoost 0x4e29 (PowerMgmt, WB7). Its private folder, C:/Data,
-# the CPU pinning (kernel HAL 19) and its own thread flags need none.
-NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x24000000 libs=libc,libpthread,libm caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt
+# the CPU pinning (kernel HAL 19) and its own thread flags need none. A 1 GB heap needs kernel wb10b's euser (the
+# hybrid heap's paged zone capped at 128 MB: 1152 MB of address space, not 2 GB).
+NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x40000000 libs=libc,libpthread,libm caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt

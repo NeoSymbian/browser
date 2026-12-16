@@ -10,11 +10,19 @@ use crate::library::Bookmark;
 /// Where typed text goes: an address as typed (with https:// added), else a DuckDuckGo search.
 pub fn parse(text: &str) -> String {
     let t = text.trim();
-    if ["https://", "http://", "file:", "neo:"]
-        .iter()
-        .any(|s| t.starts_with(s))
-    {
+    if ["file:", "neo:"].iter().any(|s| t.starts_with(s)) {
         return t.into();
+    }
+    if let Some(rest) = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+    {
+        // the engine refuses what it can't parse ("not an address" ends its session): a bad host or port is a search
+        return if authority_ok(rest) && !t.contains(char::is_whitespace) {
+            t.into()
+        } else {
+            search(t)
+        };
     }
     let host = t.split('/').next().unwrap_or("");
     if !t.contains(char::is_whitespace)
@@ -23,6 +31,32 @@ pub fn parse(text: &str) -> String {
         return format!("https://{t}");
     }
     search(t)
+}
+
+/// An address's authority (up to the path) as a URL parser takes it: a host, and a port of digits up to 65535 if any.
+fn authority_ok(rest: &str) -> bool {
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = auth.rsplit('@').next().unwrap_or("");
+    let (host, port) = match host_port.strip_prefix('[') {
+        // [IPv6]:port
+        Some(v6) => match v6.split_once(']') {
+            Some((h, p)) => (h, p.strip_prefix(':')),
+            None => return false,
+        },
+        None => match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        },
+    };
+    let bracketed = host_port.starts_with('[');
+    !host.is_empty()
+        && (bracketed || !host.contains(':'))
+        && port.is_none_or(|p| {
+            p.is_empty()
+                || (p.len() <= 5
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u32>().is_ok_and(|n| n <= 65535))
+        })
 }
 
 /// The web search for `text` (the "Search for …" row), whatever it looks like.
@@ -116,6 +150,18 @@ mod tests {
             "https://duckduckgo.com/?q=c%2B%2B+%26+rust"
         );
         assert_eq!(parse("neo:start"), "neo:start");
+        assert_eq!(
+            parse("http://192.168.3.20:8099/a"),
+            "http://192.168.3.20:8099/a"
+        );
+        assert_eq!(parse("http://[::1]:80/"), "http://[::1]:80/");
+        // seen on the Pixel: two addresses typed into one, the port "8http" (the engine ended its session)
+        assert!(
+            parse("http://192.168.3.20:8http://192.168.3.20:8099/x")
+                .starts_with("https://duckduckgo.com/")
+        );
+        assert!(parse("https://a.org:99999/").starts_with("https://duckduckgo.com/"));
+        assert!(parse("https:///x").starts_with("https://duckduckgo.com/"));
         assert_eq!(parse("file:///c:/pages/a.html"), "file:///c:/pages/a.html");
     }
 

@@ -288,6 +288,8 @@ component Source inherits Rectangle {
 // 10 + n the n-th recent file.
 export component UploadSheet inherits Sheet {
     in property <[RecentFile]> recent;
+    // the memory card's drive ("E:"); "" hides Memory card (WB10k)
+    in property <string> card;
     callback chosen(int);
     callback cancelled();
     title: "";
@@ -329,10 +331,10 @@ export component UploadSheet inherits Sheet {
             }
         }
 
-        Source {
+        if root.card != "": Source {
             icon: @image-url("@neoui/icons/sys/sdcard.svg");
             label: "Memory card";
-            detail: "E:";
+            detail: root.card;
             clicked => {
                 root.open = false;
                 root.chosen(2);
@@ -629,7 +631,8 @@ component Tiles inherits Rectangle {
 }
 
 // br2-menu: the Options panel. `chosen(i)`: 0 New tab, 1 Find in page, 2 Share, 3 Copy link, 4 Desktop site,
-// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings, 9 Shortcut (add or remove the page). A tile closes the panel.
+// 5 Bookmarks, 6 History, 7 Downloads, 8 Settings, 9 Shortcut (add or remove the page), 10 Reading view (on or off,
+// WB10k). A tile closes the panel.
 export component OptionsSheet inherits Sheet {
     in property <bool> desktop-site;
     in property <bool> has-page: true;
@@ -650,6 +653,7 @@ export component OptionsSheet inherits Sheet {
             { icon: @image-url("icons/link.svg"), label: "Copy link", id: 3, page: true },
             { icon: @image-url("icons/desktop.svg"), label: "Desktop site", id: 4, on: root.desktop-site },
             { icon: @image-url("@neoui/icons/sys/apps.svg"), label: "Shortcut", id: 9, page: true, on: root.is-shortcut },
+            { icon: @image-url("@neoui/icons/sys/doc.svg"), label: "Reading view", id: 10, page: true },
         ];
         chosen(i) => {
             root.open = false;

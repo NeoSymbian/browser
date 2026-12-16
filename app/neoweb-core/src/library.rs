@@ -719,6 +719,16 @@ pub struct Settings {
     pub allow_unsafe_certs: bool,
     /// A tab left for another keeps playing its media (off: leaving it pauses; closing always stops it).
     pub background_media: bool,
+    /// Save downloads to the memory card (WB10k), while there is one; else the phone.
+    pub downloads_to_card: bool,
+}
+
+/// Where downloads go on the phone (the engine's form, `/` separators).
+pub const PHONE_DOWNLOADS: &str = "C:/Data/Downloads";
+
+/// The memory card's letter: the first removable drive among `(letter, removable)` (the drives that have media).
+pub fn memory_card(drives: &[(char, bool)]) -> Option<char> {
+    drives.iter().find(|d| d.1).map(|d| d.0)
 }
 
 impl Default for Settings {
@@ -732,6 +742,7 @@ impl Default for Settings {
             cookies: Cookies::BlockThirdParty,
             allow_unsafe_certs: false,
             background_media: false,
+            downloads_to_card: false,
         }
     }
 }
@@ -739,6 +750,15 @@ impl Default for Settings {
 impl Settings {
     pub fn set_text_size(&mut self, percent: i64) {
         self.text_size = percent.clamp(80, 150) as u8;
+    }
+
+    /// The folder downloads go to (the engine's form), with memory card `card` if there is one; the upload picker
+    /// starts there too.
+    pub fn downloads_dir(&self, card: Option<char>) -> String {
+        match card {
+            Some(c) if self.downloads_to_card => format!("{c}:/Downloads"),
+            _ => PHONE_DOWNLOADS.into(),
+        }
     }
 
     /// `key value` lines.
@@ -760,6 +780,7 @@ impl Settings {
             &["allow-unsafe-certs", b(self.allow_unsafe_certs)],
         );
         line(&mut out, &["background-media", b(self.background_media)]);
+        line(&mut out, &["downloads-to-card", b(self.downloads_to_card)]);
         out
     }
 
@@ -791,6 +812,7 @@ impl Settings {
                 ("jit", Some(f)) => s.jit = f,
                 ("allow-unsafe-certs", Some(f)) => s.allow_unsafe_certs = f,
                 ("background-media", Some(f)) => s.background_media = f,
+                ("downloads-to-card", Some(f)) => s.downloads_to_card = f,
                 _ => {}
             }
         }
@@ -1020,8 +1042,18 @@ mod tests {
             cookies: Cookies::AllowAll,
             allow_unsafe_certs: true,
             background_media: true,
+            downloads_to_card: true,
         };
         assert_eq!(Settings::decode(&t.encode()), t);
+        // Save downloads to: the card only while there is one
+        assert_eq!(
+            memory_card(&[('C', false), ('D', false), ('E', true)]),
+            Some('E')
+        );
+        assert_eq!(memory_card(&[('C', false), ('Z', false)]), None);
+        assert_eq!(t.downloads_dir(Some('F')), "F:/Downloads");
+        assert_eq!(t.downloads_dir(None), PHONE_DOWNLOADS);
+        assert_eq!(s.downloads_dir(Some('E')), PHONE_DOWNLOADS);
         let bad = "engine\tAltaVista\ntext-size\t400\njavascript\tyes\ncolour\tred\nlonely\n";
         let d = Settings::decode(bad);
         assert_eq!(d.text_size, 150);

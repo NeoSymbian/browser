@@ -134,6 +134,9 @@ export global BrowserState {
     in-out property <bool> settings-jit: true;
     in-out property <bool> settings-bg-media;
     in-out property <bool> settings-unsafe;
+    // WB10k: Save downloads to the memory card; the card's drive ("E:", "" when there is none)
+    in-out property <bool> settings-dl-card;
+    in property <string> card;
     // br2-cert-error / br2-offline (UI5): the error page's host and texts (neoweb-core safety)
     in property <string> error-host;
     in property <string> error-title;
@@ -924,6 +927,8 @@ export component BrowserApp inherits Window {
         jit <=> BrowserState.settings-jit;
         background-media <=> BrowserState.settings-bg-media;
         unsafe-certs <=> BrowserState.settings-unsafe;
+        downloads-to-card <=> BrowserState.settings-dl-card;
+        card: BrowserState.card;
         act(a, v) => {
             BrowserState.act(a, v);
         }
@@ -984,6 +989,7 @@ export component BrowserApp inherits Window {
 
     upload := UploadSheet {
         recent: BrowserState.recent-files;
+        card: BrowserState.card;
         chosen(i) => {
             BrowserState.act("upload", i);
         }

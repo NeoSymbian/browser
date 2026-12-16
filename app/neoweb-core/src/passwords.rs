@@ -4,15 +4,16 @@
 //! the site's sign-in form when the user touches one of its fields.
 //!
 //! The file: one record per sign-in, `site \t user \t password` (library's escaped tab-separated lines), the most
-//! recently saved last.
+//! recently saved last; on the phone this text is sealed by KEYSTORE.EXE (WB10e, the engine's `logins.rs`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::library::{line, records};
 
-/// Save is on (the owner, 2026-12-09, WB9): the store is plain text in the engine's data-caged folder; encryption with
-/// a device key, shared with the Wi-Fi keys, comes later. Off, the engine neither captures nor fills passwords.
+/// Save is on (the owner, 2026-12-09, WB9): the store is in the engine's data-caged folder, sealed since WB10e by
+/// KEYSTORE.EXE's device key (AES-256-GCM, shared with the Wi-Fi keys). Off, the engine neither captures nor fills
+/// passwords.
 pub const PASSWORDS_ENABLED: bool = true;
 
 /// The store, in NEOWEBE's data cage (SID 0xE0007008).

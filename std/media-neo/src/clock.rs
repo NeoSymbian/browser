@@ -25,6 +25,8 @@ struct State {
     audio: bool,
     /// The last answer (it never goes back).
     floor_us: i64,
+    /// The playback speed: media time per wall time.
+    rate: f64,
 }
 
 impl Default for Clock {
@@ -36,6 +38,7 @@ impl Default for Clock {
                 running: false,
                 audio: false,
                 floor_us: i64::MIN,
+                rate: 1.0,
             }),
         }
     }
@@ -46,7 +49,7 @@ impl Clock {
         let mut s = self.s.lock().unwrap();
         let mut p = s.pos_us;
         if s.running {
-            let e = s.at.elapsed().as_micros() as i64;
+            let e = (s.at.elapsed().as_micros() as f64 * s.rate) as i64;
             p += if s.audio {
                 e.min(INTERPOLATE_MAX_US)
             } else {
@@ -79,6 +82,15 @@ impl Clock {
         s.audio = audio;
         s.pos_us = p;
         s.at = Instant::now();
+    }
+
+    /// The playback speed (set before the seek that applies it).
+    pub fn set_rate(&self, rate: f64) {
+        let p = self.now_us();
+        let mut s = self.s.lock().unwrap();
+        s.pos_us = p;
+        s.at = Instant::now();
+        s.rate = rate;
     }
 
     /// A seek: the clock jumps to `pos_us`, stopped.
@@ -178,6 +190,17 @@ mod tests {
         r.add(1);
         r.add(2); // 30 falls out
         assert_eq!(r.high(), 9);
+    }
+
+    #[test]
+    fn runs_at_the_rate() {
+        let c = Clock::default();
+        c.reset(0);
+        c.set_rate(2.0);
+        c.run(true);
+        sleep(Duration::from_millis(20));
+        let t = c.now_us();
+        assert!((40_000..300_000).contains(&t), "{t}");
     }
 
     #[test]

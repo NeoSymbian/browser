@@ -8,14 +8,18 @@
 unsafe extern "C" {
     /// cxxrt: User::Heap().Check(), panics on a corrupt heap
     pub(crate) fn cxxrt_heap_check();
+    /// cxxrt: the heap's committed bytes and maximum (cheap)
+    pub(crate) fn cxxrt_heap_size(committed: *mut i32, max: *mut i32);
+    /// cxxrt: the bytes allocated on the heap (walks it under its lock)
+    pub(crate) fn cxxrt_heap_used() -> i32;
 }
 
+mod downloads;
 mod logins;
 mod random;
 mod resources;
 mod serve;
 mod siteinfo;
-mod downloads;
 mod swgl;
 mod tabs;
 
@@ -67,9 +71,10 @@ const INTERPRETER_PREFS: &[(&str, bool)] = &[
     ("layout_css_masking_enabled", true),
 ];
 
-/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on (Ion, wasm and
-/// asm.js stay off) unless this file is in the engine's private folder. The engine writes or deletes it when Settings'
-/// JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its next start.
+/// WB9b: with the feature `jit`, the Baseline Interpreter, the Baseline JIT and native regexps are on unless this file
+/// is in the engine's private folder (asm.js stays off; Ion and wasm: ION_ON, WASM_ON). The engine writes or deletes it
+/// when Settings' JIT switch arrives ([`neoweb_proto::Command::Prefs`]; NEOWEB can't write here) and reads it at its
+/// next start.
 pub(crate) const JIT_OFF: &str = "C:/Private/e0007008/jit.off";
 #[cfg(feature = "jit")]
 const BASELINE_PREFS: &[(&str, bool)] = &[
@@ -79,10 +84,63 @@ const BASELINE_PREFS: &[(&str, bool)] = &[
     ("js_native_regex_enabled", true),
 ];
 
+/// WB10f: Servo sizes its thread pools from `available_parallelism`, which this target lacks (std's unix fallback:
+/// "unsupported"), so each took `thread_pool_fallback_workers` (3) on our 8 cores. 6 gives tokio 6 workers (the
+/// connections' TLS and decompression) and the global pool (image decoding) and WebRender their maximum of 4.
+/// `session_history_max_length` 2 (default 20): a tab keeps the documents of two pages back alive, not twenty, so a
+/// long session doesn't slow down (Pixel soak: YouTube after four sites 17 s with 20, 8 s with 2); older pages reload.
+const THREAD_PREFS: &[(&str, i64)] = &[
+    ("thread_pool_fallback_workers", 6),
+    ("session_history_max_length", 2),
+];
+
+/// WB10f: `name=value` lines that override any of Servo's prefs at the engine's start (timing runs without a new
+/// build). In the engine's private folder: only the engine and AllFiles tools (fshell) can write it.
+const PREFS_FILE: &str = "C:/Private/e0007008/prefs.txt";
+
+fn file_prefs(prefs: &mut Preferences) {
+    let Ok(text) = std::fs::read_to_string(PREFS_FILE) else {
+        return;
+    };
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = PrefValue::from_booleanish_str(value.trim());
+        // set_value panics on an unknown name or a value of the wrong type
+        let set = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefs.set_value(name.trim(), value)
+        }));
+        println!(
+            "neowebe: pref {line}: {}",
+            if set.is_ok() { "set" } else { "refused" }
+        );
+    }
+}
+
+/// WB10i/WB10j: Ion and WebAssembly are off unless these files are in the engine's private folder (for A/B runs on
+/// the phone; no setting yet). Both need the JIT: they apply only when the Baseline tiers are on.
+#[cfg(feature = "jit")]
+const ION_ON: &str = "C:/Private/e0007008/ion.on";
+#[cfg(feature = "jit")]
+const WASM_ON: &str = "C:/Private/e0007008/wasm.on";
+
 /// The user agent: Firefox for Android's form (its Android version is frozen at 10), so sites send their modern mobile
 /// pages, with Servo named. Servo's own default on target_os = "symbian" is its X11 desktop one. Desktop site swaps it
 /// for serve.rs's DESKTOP_AGENT.
-const MOBILE_AGENT: &str = "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
+const MOBILE_AGENT: &str =
+    "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0 Servo/0.8.0";
+
+/// WB10d: hosts that get another user agent (the servo fork's pref `user_agent_overrides`, its requests and
+/// `navigator.userAgent`). Google's sign-in refuses browsers it doesn't know, so it sees a common mobile Chrome (Chrome's
+/// reduced form: Android 10, model "K"); if it still refuses, that is noted, not worked around (owner, WB10).
+/// shortcut: a fixed Chrome version, refresh it when Google calls it too old.
+const AGENT_OVERRIDES: &str = "accounts.google.com\tMozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/156.0.0.0 Mobile Safari/537.36";
 
 /// The engine's private folder (its SID, 0xE0007008): profile, storage, caches.
 const CONFIG_DIR: &str = "C:/Private/e0007008/profile";
@@ -252,9 +310,22 @@ pub(crate) fn start_servo(
         for (name, value) in BASELINE_PREFS {
             prefs.set_value(name, PrefValue::Bool(*value));
         }
-        println!("neowebe: jit on (baseline)");
+        let ion = std::path::Path::new(ION_ON).exists();
+        let wasm = std::path::Path::new(WASM_ON).exists();
+        prefs.set_value("js_ion_enabled", PrefValue::Bool(ion));
+        prefs.set_value("js_wasm_enabled", PrefValue::Bool(wasm));
+        println!(
+            "neowebe: jit on (baseline{}{})",
+            if ion { "+ion" } else { "" },
+            if wasm { "+wasm" } else { "" }
+        );
     }
+    for (name, value) in THREAD_PREFS {
+        prefs.set_value(name, PrefValue::Int(*value));
+    }
+    file_prefs(&mut prefs);
     prefs.user_agent = MOBILE_AGENT.into();
+    prefs.user_agent_overrides = AGENT_OVERRIDES.into();
     let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
@@ -264,7 +335,7 @@ pub(crate) fn start_servo(
     // fork's storage::shared::sqlite_path), which P.I.P.S. resolves on the current drive: the launch drive (Z: for
     // a ROM NEOWEBE) until this makes it C:
     let _ = std::env::set_current_dir(&config_dir);
-    let opts = servo::Opts {
+    let mut opts = servo::Opts {
         config_dir: Some(config_dir),
         certificate_path: ROOTS
             .iter()
@@ -274,6 +345,10 @@ pub(crate) fn start_servo(
         hard_fail: false,
         ..Default::default()
     };
+    // WB10f: the script thread's events through the time profile hooks, for the `neowebe: phases` line's `thread`
+    // (two clock reads an event; there is no time profiler to send them to)
+    opts.debug
+        .toggle_option(servo::DiagnosticsLoggingOption::ProfileScriptEvents, true);
     // the media backend, before Servo is built (the fork's media-embedder feature installs none)
     media_neo::install();
     let servo = ServoBuilder::default()
@@ -290,7 +365,10 @@ pub(crate) fn start_servo(
     }));
     // which thread calls exit() (P.I.P.S. runs atexit handlers there; the engine then dies "Killed <status>")
     extern "C" fn at_exit() {
-        println!("neowebe: exit() on thread {}", std::thread::current().name().unwrap_or("?"));
+        println!(
+            "neowebe: exit() on thread {}",
+            std::thread::current().name().unwrap_or("?")
+        );
     }
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;

@@ -278,6 +278,9 @@ export component LibraryView inherits Rectangle {
     in-out property <bool> jit: true;
     in-out property <bool> background-media;
     in-out property <bool> unsafe-certs;
+    // WB10k: the row shows only with a memory card (`card`, e.g. "E:")
+    in-out property <bool> downloads-to-card;
+    in property <string> card;
     callback act(string, int);
     visible: root.screen != 0;
     background: Theme.bg;
@@ -636,6 +639,14 @@ export component LibraryView inherits Rectangle {
                     }
                     toggled(on) => {
                         root.act("set-desktop", on ? 1 : 0);
+                    }
+                }
+                if root.card != "": SettingRow {
+                    title: "Save downloads to";
+                    detail: root.downloads-to-card ? "Memory card " + root.card : "Phone";
+                    tap => {
+                        root.downloads-to-card = !root.downloads-to-card;
+                        root.act("set-dl-card", root.downloads-to-card ? 1 : 0);
                     }
                 }
                 SectionHeader {

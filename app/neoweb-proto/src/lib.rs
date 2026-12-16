@@ -56,6 +56,14 @@
 //! - **The JIT switch (1.9, WB9b):** [`Command::Prefs`] also carries Settings' JavaScript JIT switch; the engine keeps
 //!   it as a file in its private folder and applies it from its next start (Servo takes JIT prefs only when built).
 //!
+//! - **Heap pressure (1.10, WB10b):** past [`HEAP_PRESSURE_PERCENT`] of its heap's maximum the engine sends
+//!   [`Event::HeapPressure`] (again while it stays there, at most every few seconds); NEOWEB evicts its least recently
+//!   used hidden tab that isn't playing sound with [`Command::Close`], and reloads it with [`Command::Open`] when shown.
+//!
+//! - **Downloads folder and reading view (1.11, WB10k):** [`Command::Prefs`] also names the folder downloads go to
+//!   (the phone's or the memory card's, Settings' Save downloads to); [`Command::Reader`] turns the shown page's
+//!   reading view on or off (a script the engine runs in the page: the article alone, restyled in place).
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -68,7 +76,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 9, 0);
+pub const VERSION: (u8, u8, u16) = (1, 11, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -80,6 +88,8 @@ pub const NO_TAB: u32 = u32::MAX;
 pub const SURFACE_FRAME: u8 = 2;
 /// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
 const PART_HEAD: usize = 5;
+/// The engine sends [`Event::HeapPressure`] when this share of its heap's maximum is allocated (1.10).
+pub const HEAP_PRESSURE_PERCENT: u32 = 75;
 /// The longest event NEOWEB joins from parts (a bad engine can't make it hold more).
 pub const EVENT_TOTAL_MAX: usize = 256 * 1024;
 
@@ -227,11 +237,13 @@ pub enum Command {
     /// Clear the shown page's site: its cookies and stored data (1.5).
     ClearSite,
     /// Settings' JavaScript switch and cookie rule (1.6): `cookies` 0 allows all, 1 blocks third-party; `jit` the
-    /// JavaScript JIT switch (1.9: from the engine's next start).
+    /// JavaScript JIT switch (1.9: from the engine's next start); `downloads` the folder new downloads go to (1.11,
+    /// `C:/Data/Downloads` or the memory card's; empty: the engine's default).
     Prefs {
         js: bool,
         cookies: u8,
         jit: bool,
+        downloads: String,
     },
     /// The shown page's media (1.6): `value` is the seek position in ms or the volume 0–100.
     MediaOp {
@@ -246,6 +258,8 @@ pub enum Command {
     HistoryList,
     /// Go this many steps back (negative) or forward in the shown tab's history (1.8).
     Go(i32),
+    /// The shown page's reading view on, or off again (1.11).
+    Reader,
 }
 
 /// What [`Command::MediaOp`] does.
@@ -480,6 +494,12 @@ pub enum Event {
         current: u32,
         urls: Vec<String>,
     },
+    /// The engine's heap is past [`HEAP_PRESSURE_PERCENT`] of its maximum (1.10): `used_mb` allocated of `max_mb`.
+    /// NEOWEB frees a hidden tab's page.
+    HeapPressure {
+        used_mb: u32,
+        max_mb: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -679,12 +699,21 @@ impl Command {
             Command::SiteInfo => w.u8(28),
             Command::ClearSite => w.u8(29),
             Command::MediaOp { op, value } => w.u8(30).u8(*op as u8).u32(*value),
-            Command::Prefs { js, cookies, jit } => {
-                w.u8(31).u8(*js as u8).u8(*cookies).u8(*jit as u8)
-            }
+            Command::Prefs {
+                js,
+                cookies,
+                jit,
+                downloads,
+            } => w
+                .u8(31)
+                .u8(*js as u8)
+                .u8(*cookies)
+                .u8(*jit as u8)
+                .str(downloads, 1024),
             Command::VideoShown { seq } => w.u8(32).u32(*seq),
             Command::HistoryList => w.u8(33),
             Command::Go(n) => w.u8(34).i32(*n),
+            Command::Reader => w.u8(35),
         }
         .0
     }
@@ -793,10 +822,12 @@ impl Command {
                 js: r.bool()?,
                 cookies: r.u8()?,
                 jit: r.bool()?,
+                downloads: r.str()?,
             },
             32 => Command::VideoShown { seq: r.u32()? },
             33 => Command::HistoryList,
             34 => Command::Go(r.i32()?),
+            35 => Command::Reader,
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -981,6 +1012,7 @@ impl Event {
                 }
                 w
             }
+            Event::HeapPressure { used_mb, max_mb } => w.u8(25).u32(*used_mb).u32(*max_mb),
         }
         .0
     }
@@ -1132,6 +1164,10 @@ impl Event {
             24 => Event::HistoryList {
                 current: r.u32()?,
                 urls: r.list(|r| r.str())?,
+            },
+            25 => Event::HeapPressure {
+                used_mb: r.u32()?,
+                max_mb: r.u32()?,
             },
             _ => return Err(BadMessage),
         };
@@ -1323,11 +1359,13 @@ mod tests {
                 js: false,
                 cookies: 1,
                 jit: false,
+                downloads: String::new(),
             },
             Command::Prefs {
                 js: true,
                 cookies: 0,
                 jit: true,
+                downloads: "E:/Downloads".to_string(),
             },
             Command::MediaOp {
                 op: MediaOp::Seek,
@@ -1336,6 +1374,7 @@ mod tests {
             Command::VideoShown { seq: 9 },
             Command::HistoryList,
             Command::Go(-3),
+            Command::Reader,
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,
@@ -1466,6 +1505,10 @@ mod tests {
             },
             Event::Fullscreen { on: true },
             Event::VideoFrame { seq: 5 },
+            Event::HeapPressure {
+                used_mb: 433,
+                max_mb: 576,
+            },
             Event::HistoryList {
                 current: 1,
                 urls: vec![

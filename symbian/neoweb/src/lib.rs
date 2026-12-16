@@ -219,6 +219,9 @@ impl Model {
                         op: MediaOp::Pause,
                         value: 0,
                     });
+                    if let Some(o) = old {
+                        self.tabs.set_audio(o, false);
+                    }
                 }
                 self.apply_change(ui, c)
             }
@@ -227,9 +230,11 @@ impl Model {
     }
 
     /// The shown tab's last frame becomes its thumbnail. None while the engine draws the page into the surface: the
-    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10).
+    /// frame is older than the page then (Espoo's picture on Nokia after ←, 2026-12-10). Whether it plays sound is
+    /// kept too (heap pressure spares it).
     fn keep_thumb(&mut self) {
         let Some(cur) = self.tabs.current else { return };
+        self.tabs.set_audio(cur, self.playing());
         self.thumbs.retain(|(t, _)| *t != cur);
         if let Some(img) = self.frame.take()
             && self.page_rows.is_none()
@@ -378,6 +383,8 @@ impl Model {
                     let (title, url) = (self.live.title.clone(), self.live.url.clone());
                     self.note = Some(self.lib.toggle_shortcut(&title, &url));
                 }
+                // WB10k: the engine's reader script toggles the page's reading view
+                10 if self.showing_web => self.out.push(Command::Reader),
                 // the same setting as Settings' switch: saved, the Settings row follows
                 4 => {
                     let on = !self.lib.settings.desktop_site;
@@ -935,6 +942,19 @@ impl Model {
                     self.lib.show(ui);
                 }
             }
+            // WB10b: free a hidden tab's page; it keeps its card and address and reloads when shown
+            Event::HeapPressure { used_mb, max_mb } => match self.tabs.evict() {
+                Some(tab) => {
+                    dprintln!(
+                        "neoweb: heap {}/{} MB: evicting tab {}",
+                        used_mb,
+                        max_mb,
+                        tab
+                    );
+                    self.out.push(Command::Close { tab });
+                }
+                None => dprintln!("neoweb: heap {}/{} MB: no tab to evict", used_mb, max_mb),
+            },
             Event::Created { tab, opener } => {
                 self.keep_thumb();
                 let c = self.tabs.created(tab, opener);
@@ -1028,9 +1048,18 @@ impl Model {
             return Some(Command::Files { id, paths });
         }
         let mut filter = controls::picker_filter(&accept, i == 0);
+        // WB10k: Files starts in the downloads folder, Memory card at the card's root (Photos where Files likes)
+        let start = if i == 0 {
+            String::new()
+        } else {
+            self.lib.upload_start(i == 2)
+        };
         // the shell's OPEN takes 256 bytes of argument: a longer filter would cancel the picker (review #11)
-        if filter.len() > ipc::ARG_MAX {
+        if filter.len() + 1 + start.len() > ipc::ARG_MAX {
             filter.clear();
+        }
+        if !start.is_empty() {
+            filter = alloc::format!("{filter}\n{start}");
         }
         let files = neoui_proto::open::files::KEY;
         match app.open(files, neoui_proto::open::files::PICK, &filter) {
@@ -1918,7 +1947,8 @@ fn run() -> Result<(), i32> {
                             | Event::Created { .. }
                             | Event::Download { .. }
                             | Event::SiteInfo { .. }
-                            | Event::HistoryList { .. }),
+                            | Event::HistoryList { .. }
+                            | Event::HeapPressure { .. }),
                         ) => match m.control(&app, &ui, event) {
                             Some(answer) => connection.send(answer),
                             None => Ok(()),

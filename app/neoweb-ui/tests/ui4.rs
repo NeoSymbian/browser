@@ -222,6 +222,14 @@ fn ui4_boards() {
     );
     assert!(st.get_settings_desktop() && !st.get_settings_js() && st.get_settings_unsafe());
     assert!(!st.get_settings_jit());
+    // WB10k: Save downloads to, under Desktop site, only with a memory card
+    st.set_card("E:".into());
+    s.draw_at(GESTURES);
+    s.tap(100.0, 334.0);
+    assert_eq!(s.take_acts(), acts(&[("set-dl-card", 1)]));
+    assert!(st.get_settings_dl_card());
+    st.set_card("".into());
+    s.draw_at(GESTURES);
     // Search engine: a ChoiceSheet; Google is the second of four rows
     s.tap(100.0, 118.0);
     s.draw_at(GESTURES);

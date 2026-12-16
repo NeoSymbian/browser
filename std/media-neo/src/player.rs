@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ use crate::clock::{self, Clock, Recent, Verdict};
 use crate::feed::{Coded, Feed, Next, Queues, index};
 use crate::mse::Mse;
 use crate::platform;
+use crate::stretch::Stretch;
 
 /// Sound decoded ahead of the output.
 const AUDIO_AHEAD_US: u64 = 200_000;
@@ -88,6 +89,8 @@ pub(crate) struct Shared {
     mse: Arc<Mse>,
     feed: OnceLock<Arc<dyn Feed>>,
     starving: [AtomicBool; 2],
+    /// [`crate::PAINTS`] when the last inline picture went to WebRender
+    handed_at: AtomicU32,
 }
 
 impl Shared {
@@ -188,6 +191,7 @@ impl NeoPlayer {
             mse: Arc::new(Mse::default()),
             feed: OnceLock::new(),
             starving: [AtomicBool::new(false), AtomicBool::new(false)],
+            handed_at: AtomicU32::new(u32::MAX),
         });
         NeoPlayer {
             id,
@@ -417,8 +421,25 @@ impl Player for NeoPlayer {
     }
 
     fn set_playback_rate(&self, rate: f64) -> Result<(), PlayerError> {
-        // shortcut: plays at 1.0 whatever the rate (no time stretching); WB7 needs none
-        self.s.ctl().rate = rate;
+        // WB10l: the speed menu's range, with room; 0 and negative speeds are not played
+        if !(0.25..=4.0).contains(&rate) {
+            return Err(PlayerError::Backend(format!(
+                "playback rate {rate} not supported"
+            )));
+        }
+        {
+            let mut c = self.s.ctl();
+            if (c.rate - rate).abs() < 1e-3 {
+                return Ok(());
+            }
+            c.rate = rate;
+        }
+        self.s.clock.set_rate(rate);
+        // the sound already decoded and queued is at the old speed: start again from here (Servo asked for no seek,
+        // so it ignores the SeekDone)
+        if self.s.feed.get().is_some() {
+            self.seek(self.s.clock.now_us().max(0) as f64 / 1e6)?;
+        }
         Ok(())
     }
 
@@ -668,6 +689,9 @@ fn demux(s: Arc<Shared>) {
     }
 }
 
+/// Pictures decoded ahead of the shown one at most.
+const LOOKAHEAD: usize = 4;
+
 fn video_thread(s: Arc<Shared>) {
     platform::pin(platform::VIDEO_CPU);
     let feed = s.feed.get().unwrap().clone();
@@ -693,7 +717,7 @@ fn video_thread(s: Arc<Shared>) {
         };
         // WB7c: the direct path ended (the controls came back, a pause): the page shows its last picture
         if let Some(f) = crate::surface::left_over() {
-            inline(&s, &f);
+            inline(&s, &f, true);
         }
         if g != epoch {
             (epoch, target) = (g, t);
@@ -703,50 +727,64 @@ fn video_thread(s: Arc<Shared>) {
             }
             (preroll, ended, skip_to_key, shown) = (true, false, false, None);
         }
+        // one step of the feed: a packet decoded (or skipped), the end, or nothing within `wait` (false)
+        macro_rules! feed_one {
+            ($wait:expr) => {
+                match feed.next(Kind::Video, epoch, $wait) {
+                    Next::Packet(c) => 'arm: {
+                        s.starving[0].store(false, Ordering::Relaxed);
+                        if skip_to_key && !c.p.key {
+                            break 'arm true;
+                        }
+                        skip_to_key = false;
+                        if late && c.track.codec == av::Codec::H264 && disposable(&c.p.data) {
+                            stats.skipped += 1;
+                            break 'arm true;
+                        }
+                        if dec.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &c.track)) {
+                            match crate::h264::decoder(&c.track) {
+                                Ok(d) => dec = Some((c.track.clone(), d)),
+                                Err(e) => {
+                                    s.error(format!(
+                                        "can't decode {}: {e:?}",
+                                        c.track.codec.name()
+                                    ));
+                                    ended = true;
+                                    s.set_done(Kind::Video, epoch);
+                                    break 'arm true;
+                                }
+                            }
+                        }
+                        let d = &mut dec.as_mut().unwrap().1;
+                        let _ = d.decode(&c.p, &mut out);
+                        frames.extend(out.drain(..));
+                        true
+                    }
+                    Next::End => {
+                        if let Some(d) = &mut dec {
+                            d.1.flush(&mut out);
+                            frames.extend(out.drain(..));
+                        }
+                        ended = true;
+                        s.starving[0].store(false, Ordering::Relaxed);
+                        if frames.is_empty() {
+                            s.set_done(Kind::Video, epoch);
+                        }
+                        true
+                    }
+                    Next::Wait => {
+                        s.starving[0].store(playing && frames.is_empty(), Ordering::Relaxed);
+                        false
+                    }
+                }
+            };
+        }
         let Some(f) = frames.front() else {
             if ended {
                 s.wait(Duration::from_millis(50));
                 continue;
             }
-            match feed.next(Kind::Video, epoch, Duration::from_millis(20)) {
-                Next::Packet(c) => {
-                    s.starving[0].store(false, Ordering::Relaxed);
-                    if skip_to_key && !c.p.key {
-                        continue;
-                    }
-                    skip_to_key = false;
-                    if late && c.track.codec == av::Codec::H264 && disposable(&c.p.data) {
-                        stats.skipped += 1;
-                        continue;
-                    }
-                    if dec.as_ref().is_none_or(|d| !Arc::ptr_eq(&d.0, &c.track)) {
-                        match crate::h264::decoder(&c.track) {
-                            Ok(d) => dec = Some((c.track.clone(), d)),
-                            Err(e) => {
-                                s.error(format!("can't decode {}: {e:?}", c.track.codec.name()));
-                                ended = true;
-                                s.set_done(Kind::Video, epoch);
-                                continue;
-                            }
-                        }
-                    }
-                    let d = &mut dec.as_mut().unwrap().1;
-                    let _ = d.decode(&c.p, &mut out);
-                    frames.extend(out.drain(..));
-                }
-                Next::End => {
-                    if let Some(d) = &mut dec {
-                        d.1.flush(&mut out);
-                        frames.extend(out.drain(..));
-                    }
-                    ended = true;
-                    s.starving[0].store(false, Ordering::Relaxed);
-                    if frames.is_empty() {
-                        s.set_done(Kind::Video, epoch);
-                    }
-                }
-                Next::Wait => s.starving[0].store(playing, Ordering::Relaxed),
-            }
+            feed_one!(Duration::from_millis(20));
             continue;
         };
         // decoded on the way from the key frame to a seek's target: never shown (bar the very last picture)
@@ -755,7 +793,7 @@ fn video_thread(s: Arc<Shared>) {
             continue;
         }
         if preroll {
-            present(&s, frames.pop_front().unwrap(), &mut convert);
+            present(&s, frames.pop_front().unwrap(), &mut convert, true);
             (preroll, shown) = (false, Some(Instant::now()));
             s.ready(Kind::Video, epoch);
         } else if !playing {
@@ -766,14 +804,23 @@ fn video_thread(s: Arc<Shared>) {
             let since = shown.map(|t| t.elapsed().as_micros() as i64);
             match clock::verdict(early, convert.high(), since) {
                 Verdict::Hold(us) => {
+                    // decode ahead while a picture waits for its time: a hardware decoder (Venus, WB10h) gives a
+                    // picture several packets after its own, and fed only when nothing waits it fell behind
+                    if !ended && frames.len() < LOOKAHEAD && feed_one!(Duration::ZERO) {
+                        continue;
+                    }
                     s.wait(Duration::from_micros(us.clamp(1_000, 20_000) as u64));
                     continue;
                 }
                 Verdict::Show => {
-                    present(&s, frames.pop_front().unwrap(), &mut convert);
+                    if present(&s, frames.pop_front().unwrap(), &mut convert, false) {
+                        stats.shown(early);
+                    } else {
+                        dropped += 1;
+                        stats.dropped += 1;
+                    }
                     shown = Some(Instant::now());
                     late = false;
-                    stats.shown(early);
                 }
                 Verdict::Drop => {
                     frames.pop_front();
@@ -869,25 +916,38 @@ impl SyncStats {
 }
 
 /// The picture into NEOWEB's surface (WB7c's direct path, full screen: the converter's time counts), else to Servo's
-/// renderer (inline video).
-fn present(s: &Shared, f: video::Frame, convert: &mut Recent) {
+/// renderer (inline video); false when it wasn't shown.
+fn present(s: &Shared, f: video::Frame, convert: &mut Recent, force: bool) -> bool {
     let t0 = Instant::now();
     match crate::surface::draw(f) {
-        Ok(us) => convert.add(us),
+        Ok(us) => {
+            convert.add(us);
+            true
+        }
         Err(f) => {
-            inline(s, &f);
+            let handed = inline(s, &f, force);
             convert.add(t0.elapsed().as_micros() as i64);
+            handed
         }
     }
 }
 
-/// The picture to Servo's renderer (WebRender paints it in the page).
-fn inline(s: &Shared, f: &video::Frame) {
-    let Some(r) = &s.renderer else { return };
-    if let Some(v) = crate::frame::bgra(f) {
-        r.lock().unwrap().render(v);
-        s.send(PlayerEvent::VideoFrameUpdated);
+/// The picture to Servo's renderer (WebRender paints it in the page), unless the last one isn't painted yet (`force`:
+/// the first after a start or seek). Each is a copy WebRender keeps until a paint uploads it: software VP8 at 50 fps
+/// inline, painted twice a second, grew the heap 50 MB a second on the Pixel (WB10g).
+fn inline(s: &Shared, f: &video::Frame, force: bool) -> bool {
+    let Some(r) = &s.renderer else { return false };
+    let paints = crate::PAINTS.load(Ordering::Relaxed);
+    if !force && s.handed_at.load(Ordering::Relaxed) == paints {
+        return false;
     }
+    let Some(v) = crate::frame::bgra(f) else {
+        return false;
+    };
+    s.handed_at.store(paints, Ordering::Relaxed);
+    r.lock().unwrap().render(v);
+    s.send(PlayerEvent::VideoFrameUpdated);
+    true
 }
 
 /// The audio output and what has been written to it.
@@ -911,22 +971,25 @@ fn audio_thread(s: Arc<Shared>) {
     let mut no_out = false;
     let mut pending: VecDeque<i16> = VecDeque::new();
     let mut pcm = Vec::new();
+    // WB10l: another speed than 1, set at each seek (a speed change is one)
+    let mut stretch: Option<Stretch> = None;
     // (frames written when the anchor's first sample is played, its time)
     let mut anchor: Option<(u64, i64)> = None;
     let mut ended = false;
     // the output's count and when it last moved, at the end
     let mut stuck: Option<(u64, Instant)> = None;
     loop {
-        let (g, t, playing, volume) = {
+        let (g, t, playing, volume, speed) = {
             let c = s.ctl();
             if c.stopped {
                 return;
             }
-            (c.epoch, c.target_us, c.playing(), c.volume())
+            (c.epoch, c.target_us, c.playing(), c.volume(), c.rate)
         };
         if g != epoch {
             (epoch, target) = (g, t);
             pending.clear();
+            stretch = None;
             if let Some(d) = &mut dec {
                 d.1.reset();
             }
@@ -1017,7 +1080,14 @@ fn audio_thread(s: Arc<Shared>) {
                         anchor = Some((w, c.p.pts_us.max(target)));
                         s.ready(Kind::Audio, epoch);
                     }
-                    pending.extend(&pcm[skip..]);
+                    if speed == 1.0 {
+                        pending.extend(&pcm[skip..]);
+                    } else {
+                        let st = stretch.get_or_insert_with(|| Stretch::new(speed, rate, ch));
+                        let mut slow = Vec::new();
+                        st.push(&pcm[skip..], &mut slow);
+                        pending.extend(slow);
+                    }
                 }
                 Next::End => {
                     ended = true;
@@ -1051,7 +1121,10 @@ fn audio_thread(s: Arc<Shared>) {
         }
         let played = o.o.played();
         if let Some((w0, p0)) = anchor {
-            let us = (played as i64 - w0 as i64) * 1_000_000 / i64::from(o.rate) - o.o.latency_us();
+            // the output's frames are media time divided by the speed
+            let us = ((played as i64 - w0 as i64) * 1_000_000 / i64::from(o.rate)
+                - o.o.latency_us()) as f64;
+            let us = (us * stretch.as_ref().map_or(1.0, Stretch::speed)) as i64;
             s.clock.set_audio_master(true);
             s.clock.set(p0 + us.max(0), true);
         }
@@ -1074,6 +1147,13 @@ fn audio_thread(s: Arc<Shared>) {
     }
 }
 
+/// The position reported at the end of the stream: the duration when it is known (finite), never before the clock.
+fn end_position(clock: f64, duration: Option<f64>) -> f64 {
+    duration
+        .filter(|d| d.is_finite())
+        .map_or(clock, |d| d.max(clock))
+}
+
 /// Position reports, the media boost, buffering and the end.
 fn control(s: Arc<Shared>) {
     let mut last_pos = Instant::now();
@@ -1081,7 +1161,7 @@ fn control(s: Arc<Shared>) {
     let mut starved_since: Option<Instant> = None;
     let mut buffering = false;
     loop {
-        let (playing, end) = {
+        let (playing, end, duration) = {
             let mut c = s.ctl();
             if c.stopped {
                 return;
@@ -1090,11 +1170,13 @@ fn control(s: Arc<Shared>) {
             if end {
                 c.ended = true;
             }
-            (c.playing(), end)
+            (c.playing(), end, c.duration)
         };
         if end {
             s.clock.run(false);
-            s.send(PlayerEvent::PositionChanged(s.clock.now_us() as f64 / 1e6));
+            // the clock stops at the last picture (19.967 s of 20): Servo's "ended playback" wants position >= duration
+            let at = s.clock.now_us() as f64 / 1e6;
+            s.send(PlayerEvent::PositionChanged(end_position(at, duration)));
             s.send(PlayerEvent::EndOfStream);
         }
         if playing {
@@ -1130,6 +1212,14 @@ fn control(s: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_is_reported_at_the_duration() {
+        assert_eq!(end_position(19.967, Some(20.0)), 20.0);
+        assert_eq!(end_position(20.1, Some(20.0)), 20.1);
+        assert_eq!(end_position(19.967, Some(f64::INFINITY)), 19.967); // MSE without a duration
+        assert_eq!(end_position(19.967, None), 19.967);
+    }
 
     #[test]
     fn disposable_is_non_reference_slices_only() {
