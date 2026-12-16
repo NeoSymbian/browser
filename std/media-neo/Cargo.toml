@@ -31,6 +31,8 @@ log = "0.4"
 e32.workspace = true
 # NeoAudio's protocol (AUDIOD): 1.2 (WB7e), whose INFO says how much the ADSP still holds and when it counted
 neoaudio = { git = "https://github.com/NeoSymbian/neohw", rev = "be83269624061f7be7be6c4d6d1d1c6335b04edf" }
+# WB10h: NeoVideo, the hardware video decoder's contract (VENUSD.EXE on Venus, docs hardware/venus.md VN6)
+neovideo = { git = "https://github.com/NeoSymbian/neohw", rev = "ee4d38fc8e9a6a60dd789d029f4be0f430f36d12" }
 
 [lints.rust]
 # NeoSymbian's target_os, unknown to host builds

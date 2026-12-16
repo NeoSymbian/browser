@@ -18,6 +18,8 @@ mod player;
 mod sink;
 pub mod surface;
 mod types;
+#[cfg(target_os = "symbian")]
+mod venus;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
