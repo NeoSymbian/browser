@@ -39,6 +39,33 @@ struct Venus {
     uv: Vec<u8>,
 }
 
+
+/// NeoVideo, starting VENUSD when it isn't running (it loads and boots Venus's firmware in about 1 s); Err(-1) when
+/// it doesn't come up.
+fn connect() -> Result<Session, i32> {
+    let (major, minor, build) = neovideo::VERSION;
+    let v = TVersion {
+        major: major as u8,
+        minor: minor as u8,
+        build: build as u16,
+    };
+    if let Ok(s) = Session::connect(neovideo::NAME, v) {
+        return Ok(s);
+    }
+    let p = e32::process::Process::spawn("VENUSD.EXE", "").map_err(|_| -1)?;
+    p.resume();
+    for _ in 0..40 {
+        e32::time::sleep(100_000);
+        if let Ok(s) = Session::connect(neovideo::NAME, v) {
+            return Ok(s);
+        }
+        if p.exit_info().is_some() {
+            break;
+        }
+    }
+    Err(-1)
+}
+
 impl Venus {
     fn open(t: &Track) -> Result<Self, i32> {
         let c = match t.codec {
@@ -46,16 +73,7 @@ impl Venus {
             Codec::Vp9 => neovideo::codec::VP9,
             _ => return Err(-1),
         };
-        let (major, minor, build) = neovideo::VERSION;
-        let s = Session::connect(
-            neovideo::NAME,
-            TVersion {
-                major: major as u8,
-                minor: minor as u8,
-                build: build as u16,
-            },
-        )
-        .map_err(|_| -1)?; // VENUSD isn't running: quietly software
+        let s = connect()?; // no VENUSD: quietly software
         let config = TPtrC8::new(&t.config);
         let mut a = TIpcArgs::new();
         a.int(0, c)
