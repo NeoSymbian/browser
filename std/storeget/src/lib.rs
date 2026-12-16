@@ -5,6 +5,7 @@
 //! - **DOWNLOAD:** one thread per download writes `DL_DIR<sha256>.part`, resumed with `Range` (a 200 or 416 reply
 //!   starts it again), checks the sha256 and renames it `<sha256>.pkg`. A network failure keeps the part for a later
 //!   resume; a wrong sha256 deletes it.
+//! - **POST** (1.1, ratings): the same worker threads send a JSON body to an app's rating URL; no redirects.
 //! - **WATCH** is completed by the download's thread (message handles are valid in every thread of the process).
 
 #[cfg(target_os = "symbian")]
@@ -25,7 +26,10 @@ use e32::sys::err::{
 #[allow(dead_code)]
 // the whole contract is kept identical to the store copy, client-side items included
 mod ipc;
-use ipc::{CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, ORIGIN, allowed, http_error, op};
+use ipc::{
+    CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, MAX_POST, ORIGIN, allowed, allowed_post,
+    http_error, op,
+};
 
 #[cfg(target_os = "symbian")]
 e32::main!(main);
@@ -113,9 +117,9 @@ fn call(agent: &ureq::Agent, url: &str, from: u64) -> Result<Response, i32> {
     }
 }
 
-/// Slot 2's lines: `x-neo-sig` and `etag`, when the reply has them.
-fn header_lines(sig: Option<&str>, etag: Option<&str>) -> String {
-    [("x-neo-sig", sig), ("etag", etag)]
+/// Slot 2's lines: `x-neo-sig`, `etag` and `date` (NEOSTORE's clock for signed ratings), when the reply has them.
+fn header_lines(sig: Option<&str>, etag: Option<&str>, date: Option<&str>) -> String {
+    [("x-neo-sig", sig), ("etag", etag), ("date", date)]
         .into_iter()
         .filter_map(|(name, v)| v.map(|v| format!("{name}: {v}\n")))
         .collect()
@@ -139,7 +143,11 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<Fetched, i32> {
     if status != 200 {
         return Err(http_error(status));
     }
-    let headers = header_lines(header(&resp, "x-neo-sig"), header(&resp, "etag"));
+    let headers = header_lines(
+        header(&resp, "x-neo-sig"),
+        header(&resp, "etag"),
+        header(&resp, "date"),
+    );
     // shortcut: ureq's 10 MB body limit (KErrNoMemory past it); the index and images are far smaller
     let body = resp.body_mut().read_to_vec().map_err(net_err)?;
     Ok(Fetched { body, headers })
@@ -209,7 +217,31 @@ fn get(agent: &ureq::Agent, kept: &Kept, m: &Message) -> Result<i32, i32> {
     }
 }
 
-/// The GET threads: they take GET messages from the returned queue.
+/// POST slot 1's JSON to slot 0's rating URL: 0 for a 2xx reply, else its [`http_error`].
+fn post(agent: &ureq::Agent, m: &Message) -> Result<i32, i32> {
+    let url = String::from_utf8(m.read8_vec(0)?).map_err(|_| KERR_ARGUMENT)?;
+    if !allowed_post(&url) {
+        return Err(KERR_PERMISSION_DENIED);
+    }
+    let body = m.read8_vec(1)?;
+    if body.len() > MAX_POST {
+        return Err(KERR_ARGUMENT);
+    }
+    let resp = agent
+        .post(&url)
+        .header("User-Agent", "storeget")
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .map_err(net_err)?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(0)
+    } else {
+        Err(http_error(status.as_u16()))
+    }
+}
+
+/// The GET threads: they take GET and POST messages from the returned queue.
 fn get_threads(agent: &ureq::Agent) -> Sender<Message> {
     let (tx, rx) = channel::<Message>();
     let rx = Arc::new(Mutex::new(rx));
@@ -223,7 +255,11 @@ fn get_threads(agent: &ureq::Agent) -> Sender<Message> {
                 loop {
                     let m = rx.lock().unwrap().recv();
                     let Ok(m) = m else { break };
-                    let r = get(&agent, &kept, &m);
+                    let r = if m.function() == op::POST {
+                        post(&agent, &m)
+                    } else {
+                        get(&agent, &kept, &m)
+                    };
                     m.complete(r.unwrap_or_else(|e| e));
                 }
             });
@@ -478,7 +514,7 @@ impl Service for StoreGet {
     fn message(&mut self, session: &mut u32, m: Message) {
         let job = || self.jobs.get(&m.int(0)).cloned();
         match m.function() {
-            op::GET => {
+            op::GET | op::POST => {
                 if let Err(e) = self.gets.send(m) {
                     e.0.complete(KERR_NO_MEMORY);
                 }
@@ -584,11 +620,15 @@ mod tests {
     #[test]
     fn texts() {
         assert_eq!(
-            header_lines(Some("abc"), Some("\"e1\"")),
+            header_lines(Some("abc"), Some("\"e1\""), None),
             "x-neo-sig: abc\netag: \"e1\"\n"
         );
-        assert_eq!(header_lines(None, Some("e")), "etag: e\n");
-        assert_eq!(header_lines(None, None), "");
+        assert_eq!(header_lines(None, Some("e"), None), "etag: e\n");
+        assert_eq!(header_lines(None, None, None), "");
+        assert_eq!(
+            header_lines(None, None, Some("Wed, 16 Dec 2026 10:24:00 GMT")),
+            "date: Wed, 16 Dec 2026 10:24:00 GMT\n"
+        );
         assert_eq!(progress_text(5, 10, None), "done=5\ntotal=10\n");
         assert_eq!(
             progress_text(10, 10, Some("C:\\private\\e0009004\\dl\\a.pkg")),
