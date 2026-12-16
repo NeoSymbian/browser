@@ -63,7 +63,10 @@ fn net_err(e: ureq::Error) -> i32 {
     match e {
         ureq::Error::StatusCode(s) => http_error(s),
         ureq::Error::BodyExceedsLimit(_) => KERR_NO_MEMORY,
-        _ => KERR_DISCONNECTED,
+        e => {
+            println!("storeget: {e}");
+            KERR_DISCONNECTED
+        }
     }
 }
 
