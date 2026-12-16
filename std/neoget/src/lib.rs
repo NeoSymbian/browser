@@ -5,6 +5,7 @@
 //! It writes OUT.part and renames it only when the body has the announced length; a later run resumes a left-over
 //! OUT.part with `Range` (206 appends, 200 starts again). Redirects are followed only on the same host.
 
+use cxxrt as _;
 use std::io::{BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 use ureq::http::Uri;

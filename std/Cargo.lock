@@ -3993,6 +3993,7 @@ source = "git+https://github.com/NeoSymbian/neohw?rev=be83269624061f7be7be6c4d6d
 name = "neoget"
 version = "0.1.0"
 dependencies = [
+ "cxxrt",
  "e32",
  "rustls",
  "ureq",
