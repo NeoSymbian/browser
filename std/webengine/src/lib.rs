@@ -453,7 +453,9 @@ fn shot(s: Shot) -> Result<String, String> {
     // after the load completes, keep painting until no new frame came for a while: images, fonts and script
     // changes arrive in later frames (slowly, in an emulator)
     let mut last_frame = Instant::now();
-    loop {
+    let mut complete_at = None;
+    let mut repaints = 0;
+    let image = loop {
         servo.spin_event_loop();
         if state.frame_ready.replace(false) {
             webview.paint();
@@ -465,18 +467,39 @@ fn shot(s: Shot) -> Result<String, String> {
         if state.crashed.get() {
             return Err("Servo crashed".into());
         }
-        if state.complete.get() && frames > 0 && last_frame.elapsed() > s.settle {
-            break;
+        if state.complete.get() && complete_at.is_none() {
+            complete_at = Some(Instant::now());
+        }
+        // a page that never stops changing (an animation: Wikipedia's ran at 37 fps for 2 minutes) is taken a
+        // while after its load
+        let busy = complete_at.is_some_and(|t| t.elapsed() > s.settle * 4);
+        if complete_at.is_some() && frames > 0 && (last_frame.elapsed() > s.settle || busy) {
+            let image = ctx
+                .read_to_image(servo::DeviceIntRect::from_size(ctx.size2d().to_i32()))
+                .ok_or("no pixels")?;
+            // one colour all over: the frame painted had no content yet (seen on the GPU, Wikipedia after 1 frame);
+            // paint the newest display list again a few times before taking a blank page as it is
+            let blank = image.pixels().all(|p| p == image.get_pixel(0, 0));
+            if !blank || repaints == 3 {
+                if blank {
+                    println!("neowebe: shot still blank after {repaints} repaints");
+                }
+                break image;
+            }
+            repaints += 1;
+            webview.paint();
+            ctx.painted();
+            ctx.present();
+            frames += 1;
+            last_frame = Instant::now();
+            complete_at = Some(Instant::now());
         }
         if started.elapsed() > s.timeout {
             return Err(format!("timeout after {:?}, {frames} frames", s.timeout));
         }
         waker.wait(Duration::from_millis(20));
-    }
+    };
     let ms = started.elapsed().as_millis();
-    let image = ctx
-        .read_to_image(servo::DeviceIntRect::from_size(ctx.size2d().to_i32()))
-        .ok_or("no pixels")?;
     image.save(&s.out).map_err(|e| format!("{}: {e}", s.out))?;
     if s.dump {
         let png = std::fs::read(&s.out).map_err(|e| format!("{}: {e}", s.out))?;
