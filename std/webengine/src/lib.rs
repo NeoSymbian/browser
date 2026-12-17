@@ -39,7 +39,31 @@ use servo::{
     WebViewBuilder, WebViewDelegate,
 };
 
+#[cfg(not(gles))]
 e32::main!(main);
+// GL3: with Mesa, the engine runs under a TRAP (src/trap.cpp): Mesa's P.I.P.S. calls push onto the cleanup stack
+#[cfg(gles)]
+e32::main!(trapped_main);
+
+#[cfg(gles)]
+unsafe extern "C" {
+    fn neowebe_trapped(main: extern "C" fn() -> i32, leave: *mut i32) -> i32;
+}
+
+#[cfg(gles)]
+fn trapped_main() -> i32 {
+    extern "C" fn run() -> i32 {
+        main()
+    }
+    let mut leave = 0;
+    // SAFETY: the shim calls `run` once, on this thread, and writes `leave`
+    let r = unsafe { neowebe_trapped(run, &mut leave) };
+    if leave != 0 {
+        println!("neowebe: left with {leave}");
+        return leave;
+    }
+    r
+}
 
 /// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on unless JIT_OFF is there (WB9b).
 const INTERPRETER_PREFS: &[(&str, bool)] = &[

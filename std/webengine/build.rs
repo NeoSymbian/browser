@@ -16,6 +16,11 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
     }
     println!("cargo::rustc-cfg=gles");
+    // the TRAP harness Mesa's P.I.P.S. calls need (src/trap.cpp)
+    println!("cargo::rerun-if-changed=src/trap.cpp");
+    symbian_cc::build(true)
+        .file("src/trap.cpp")
+        .compile("neowebe_trap");
     println!("cargo::rustc-link-search=native={}", dir.display());
     // neodrm first: Mesa's renamed libc calls (neosymbian_open...) resolve into it
     println!("cargo::rustc-link-lib=static=neodrm");

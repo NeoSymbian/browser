@@ -47,3 +47,7 @@ getrandom03 = { package = "getrandom", version = "0.3" }
 [features]
 # WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); on unless JIT_OFF exists (WB9b)
 jit = ["servo/js_jit"]
+
+[build-dependencies]
+# GL3: src/trap.cpp, built only with Mesa (NEOMESA_DIR)
+symbian-cc = { path = "../symbian-cc" }

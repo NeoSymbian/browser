@@ -8769,6 +8769,7 @@ dependencies = [
  "servo-default-resources",
  "surfman",
  "swgl",
+ "symbian-cc",
  "ureq",
  "url",
  "webpki-roots",
