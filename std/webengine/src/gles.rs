@@ -69,6 +69,8 @@ unsafe extern "C" {
     fn eglTerminate(dpy: *mut c_void) -> u32;
     /// fork/mesa neosymbian/neodrm: a prime fd for a chunk handle, which it takes over
     fn neodrm_prime_fd_from_chunk(chunk: i32) -> i32;
+    /// neodrm's `close` (Mesa's calls are renamed to it)
+    fn neosymbian_close(fd: i32) -> i32;
 }
 
 /// P.I.P.S. lacks `sync()`; Mesa's ddebug hang report calls it.
@@ -374,8 +376,13 @@ impl GlesRenderingContext {
             rows,
         });
         if index >= p.bufs.len() || (p.width, p.skip, p.top, p.rows) != (width, skip, top, rows) {
-            // SAFETY: the handle is ours to close (taken over)
-            unsafe { neodrm_prime_fd_from_chunk(chunk) };
+            // SAFETY: the handle is ours to close: as a neodrm fd, closed at once
+            unsafe {
+                let fd = neodrm_prime_fd_from_chunk(chunk);
+                if fd >= 0 {
+                    neosymbian_close(fd);
+                }
+            }
             return Err("buffers out of order".into());
         }
         let bytes = ((top + rows) * width * 4) as isize;
