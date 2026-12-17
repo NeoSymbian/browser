@@ -4003,7 +4003,7 @@ dependencies = [
 [[package]]
 name = "neovideo"
 version = "0.1.0"
-source = "git+https://github.com/NeoSymbian/neohw?rev=ee4d38fc8e9a6a60dd789d029f4be0f430f36d12#ee4d38fc8e9a6a60dd789d029f4be0f430f36d12"
+source = "git+https://github.com/NeoSymbian/neohw?rev=7946983a1ef68ee6e8821c350eeb4e8956437e12#7946983a1ef68ee6e8821c350eeb4e8956437e12"
 
 [[package]]
 name = "neoweb-core"
@@ -8767,6 +8767,8 @@ dependencies = [
  "rustls",
  "servo",
  "servo-default-resources",
+ "servo-media-thread",
+ "servo-paint-api",
  "surfman",
  "swgl",
  "symbian-cc",

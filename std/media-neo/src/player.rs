@@ -17,10 +17,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use neo_format_media::av::{self, Kind, Track, sound, video};
+use neo_format_media::av::{self, Kind, Track, sound};
 use servo_media::MediaInstanceError;
 use servo_media_player::metadata::Metadata;
-use servo_media_player::video::VideoFrameRenderer;
+use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData, VideoFrameRenderer};
 use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent};
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_traits::MediaInstance;
@@ -30,6 +30,7 @@ use crate::audio_out::{AudioOut, OpenAudio};
 use crate::cache::{Cache, INTERRUPTED, Reader};
 use crate::clock::{self, Clock, Recent, Verdict};
 use crate::feed::{Coded, Feed, Next, Queues, index};
+use crate::gpu::Pic;
 use crate::mse::Mse;
 use crate::platform;
 use crate::stretch::Stretch;
@@ -91,6 +92,16 @@ pub(crate) struct Shared {
     starving: [AtomicBool; 2],
     /// [`crate::PAINTS`] when the last inline picture went to WebRender
     handed_at: AtomicU32,
+    /// GL4: the external image this player's pictures show as (from the painter, at the first picture)
+    gpu_id: OnceLock<Option<u64>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(Some(id)) = self.gpu_id.get() {
+            crate::gpu::forget(*id);
+        }
+    }
 }
 
 impl Shared {
@@ -192,6 +203,7 @@ impl NeoPlayer {
             feed: OnceLock::new(),
             starving: [AtomicBool::new(false), AtomicBool::new(false)],
             handed_at: AtomicU32::new(u32::MAX),
+            gpu_id: OnceLock::new(),
         });
         NeoPlayer {
             id,
@@ -697,8 +709,8 @@ fn video_thread(s: Arc<Shared>) {
     let feed = s.feed.get().unwrap().clone();
     let mut epoch = u64::MAX;
     let mut target = 0;
-    let mut dec: Option<(Arc<Track>, Box<dyn video::VideoDecode>)> = None;
-    let mut frames: VecDeque<video::Frame> = VecDeque::new();
+    let mut dec: Option<(Arc<Track>, Box<dyn crate::h264::Decode>)> = None;
+    let mut frames: VecDeque<Pic> = VecDeque::new();
     let mut out = Vec::new();
     let mut convert = Recent::default();
     let (mut preroll, mut ended, mut skip_to_key) = (true, false, false);
@@ -717,7 +729,7 @@ fn video_thread(s: Arc<Shared>) {
         };
         // WB7c: the direct path ended (the controls came back, a pause): the page shows its last picture
         if let Some(f) = crate::surface::left_over() {
-            inline(&s, &f, true);
+            inline(&s, Pic::Cpu(f), true);
         }
         if g != epoch {
             (epoch, target) = (g, t);
@@ -756,7 +768,7 @@ fn video_thread(s: Arc<Shared>) {
                             }
                         }
                         let d = &mut dec.as_mut().unwrap().1;
-                        let _ = d.decode(&c.p, &mut out);
+                        d.decode(&c.p, &mut out);
                         frames.extend(out.drain(..));
                         true
                     }
@@ -788,7 +800,7 @@ fn video_thread(s: Arc<Shared>) {
             continue;
         };
         // decoded on the way from the key frame to a seek's target: never shown (bar the very last picture)
-        if f.pts_us < target - 1000 && !(ended && frames.len() == 1) {
+        if f.pts_us() < target - 1000 && !(ended && frames.len() == 1) {
             frames.pop_front();
             continue;
         }
@@ -800,7 +812,7 @@ fn video_thread(s: Arc<Shared>) {
             s.wait(Duration::from_millis(50));
             continue;
         } else {
-            let early = f.pts_us - s.clock.now_us();
+            let early = f.pts_us() - s.clock.now_us();
             let since = shown.map(|t| t.elapsed().as_micros() as i64);
             match clock::verdict(early, convert.high(), since) {
                 Verdict::Hold(us) => {
@@ -817,7 +829,7 @@ fn video_thread(s: Arc<Shared>) {
                         stats.shown(early);
                     } else {
                         dropped += 1;
-                        stats.dropped += 1;
+                        stats.drop1();
                     }
                     shown = Some(Instant::now());
                     late = false;
@@ -826,14 +838,14 @@ fn video_thread(s: Arc<Shared>) {
                     frames.pop_front();
                     dropped += 1;
                     late = true;
-                    stats.dropped += 1;
+                    stats.drop1();
                 }
                 Verdict::SkipToKey => {
                     frames.clear();
                     skip_to_key = true;
                     dropped += 1;
                     late = true;
-                    stats.dropped += 1;
+                    stats.drop1();
                     log::debug!(
                         "media: video {} ms late, skipping to a key frame",
                         -early / 1000
@@ -885,6 +897,11 @@ impl SyncStats {
         self.av_us.push(early_us.abs());
     }
 
+    fn drop1(&mut self) {
+        self.dropped += 1;
+        crate::gpu::dropped();
+    }
+
     fn report(&mut self) {
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() < Duration::from_secs(10) {
@@ -917,37 +934,64 @@ impl SyncStats {
 
 /// The picture into NEOWEB's surface (WB7c's direct path, full screen: the converter's time counts), else to Servo's
 /// renderer (inline video); false when it wasn't shown.
-fn present(s: &Shared, f: video::Frame, convert: &mut Recent, force: bool) -> bool {
+fn present(s: &Shared, p: Pic, convert: &mut Recent, force: bool) -> bool {
     let t0 = Instant::now();
-    match crate::surface::draw(f) {
-        Ok(us) => {
-            convert.add(us);
-            true
-        }
-        Err(f) => {
-            let handed = inline(s, &f, force);
-            convert.add(t0.elapsed().as_micros() as i64);
-            handed
-        }
-    }
+    let p = match p {
+        Pic::Cpu(f) => match crate::surface::draw(f) {
+            Ok(us) => {
+                convert.add(us);
+                return true;
+            }
+            Err(f) => Pic::Cpu(f),
+        },
+        // GL4: Venus's pictures for the GPU (taken while the direct path is off) only show inline
+        p => p,
+    };
+    let handed = inline(s, p, force);
+    convert.add(t0.elapsed().as_micros() as i64);
+    handed
 }
 
 /// The picture to Servo's renderer (WebRender paints it in the page), unless the last one isn't painted yet (`force`:
 /// the first after a start or seek). Each is a copy WebRender keeps until a paint uploads it: software VP8 at 50 fps
-/// inline, painted twice a second, grew the heap 50 MB a second on the Pixel (WB10g).
-fn inline(s: &Shared, f: &video::Frame, force: bool) -> bool {
+/// inline, painted twice a second, grew the heap 50 MB a second on the Pixel (WB10g). GL4: on the GPU the picture
+/// itself goes to the engine, which converts it before the paint.
+fn inline(s: &Shared, p: Pic, force: bool) -> bool {
     let Some(r) = &s.renderer else { return false };
     let paints = crate::PAINTS.load(Ordering::Relaxed);
     if !force && s.handed_at.load(Ordering::Relaxed) == paints {
         return false;
     }
-    let Some(v) = crate::frame::bgra(f) else {
-        return false;
+    let gpu = s
+        .gpu_id
+        .get_or_init(|| crate::gpu::on().then(crate::gpu::new_id).flatten());
+    let v = match (gpu, p) {
+        (Some(id), p) => {
+            let pic = match p {
+                Pic::Gpu(g) => g,
+                Pic::Cpu(f) => Arc::new(crate::gpu::Picture::i420(f)),
+            };
+            let (w, h) = (pic.width as i32, pic.height as i32);
+            crate::gpu::show(*id, pic);
+            VideoFrame::new(w, h, Arc::new(Named(*id as u32)))
+        }
+        (None, Pic::Cpu(f)) => crate::frame::bgra(&f),
+        (None, Pic::Gpu(_)) => None,
     };
+    let Some(v) = v else { return false };
     s.handed_at.store(paints, Ordering::Relaxed);
     r.lock().unwrap().render(v);
     s.send(PlayerEvent::VideoFrameUpdated);
     true
+}
+
+/// GL4: a frame that names its external image (the engine's texture of the player's newest picture).
+struct Named(u32);
+
+impl Buffer for Named {
+    fn to_vec(&self) -> Option<VideoFrameData> {
+        Some(VideoFrameData::Texture(self.0))
+    }
 }
 
 /// The audio output and what has been written to it.

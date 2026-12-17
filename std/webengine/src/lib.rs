@@ -25,6 +25,8 @@ mod serve;
 mod siteinfo;
 mod swgl;
 mod tabs;
+#[cfg(gles)]
+mod video;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -344,6 +346,19 @@ fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
                     c.renderer(),
                     t.elapsed().as_millis()
                 );
+                // GL4: inline video on the GPU, its frames through the painter's handler for media images
+                if let Some(imports) = c.video() {
+                    media_thread::set_embedder_media_handler(video::images);
+                    media_neo::gpu::install(media_thread::embedder_media_id, imports);
+                    println!(
+                        "neowebe: video on the GPU ({})",
+                        if imports {
+                            "Venus's buffers imported"
+                        } else {
+                            "pictures uploaded"
+                        }
+                    );
+                }
                 return Rc::new(c);
             }
             Err(e) => println!("neowebe: renderer gles failed: {e}; swgl"),

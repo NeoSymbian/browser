@@ -101,12 +101,12 @@ struct Ext {
     timer: Option<Timer>,
 }
 
-struct Timer {
-    gen_queries: unsafe extern "C" fn(i32, *mut u32),
-    begin_query: unsafe extern "C" fn(u32, u32),
-    end_query: unsafe extern "C" fn(u32),
-    get_uiv: unsafe extern "C" fn(u32, u32, *mut u32),
-    get_ui64v: unsafe extern "C" fn(u32, u32, *mut u64),
+pub(crate) struct Timer {
+    pub(crate) gen_queries: unsafe extern "C" fn(i32, *mut u32),
+    pub(crate) begin_query: unsafe extern "C" fn(u32, u32),
+    pub(crate) end_query: unsafe extern "C" fn(u32),
+    pub(crate) get_uiv: unsafe extern "C" fn(u32, u32, *mut u32),
+    pub(crate) get_ui64v: unsafe extern "C" fn(u32, u32, *mut u64),
 }
 
 macro_rules! load {
@@ -212,6 +212,8 @@ pub struct GlesRenderingContext {
     copy_geo: i32,
     page: RefCell<Option<Page>>,
     times: RefCell<Times>,
+    /// GL4: inline video's pictures to RGB before each paint (`None`: its program didn't build)
+    video: RefCell<Option<crate::video::Video>>,
 }
 
 impl GlesRenderingContext {
@@ -288,6 +290,9 @@ impl GlesRenderingContext {
         println!("neowebe: gles {renderer}, {version}");
         let ext = Ext::load(&extensions).map_err(&fail)?;
         let copy = compile_copy(&*gl).map_err(&fail)?;
+        let video = crate::video::Video::new(&*gl, dpy, &extensions, proc_address)
+            .inspect_err(|e| println!("neowebe: video on the GPU off: {e}"))
+            .ok();
         let this = Self {
             dpy,
             egl,
@@ -305,6 +310,7 @@ impl GlesRenderingContext {
             copy,
             page: RefCell::new(None),
             times: RefCell::new(Times::default()),
+            video: RefCell::new(video),
         };
         this.storage(size).map_err(&fail)?;
         Ok(this)
@@ -312,6 +318,11 @@ impl GlesRenderingContext {
 
     pub fn renderer(&self) -> &str {
         &self.renderer
+    }
+
+    /// GL4: inline video goes through the GPU (`Some`), importing Venus's buffers (`Some(true)`) or uploading.
+    pub fn video(&self) -> Option<bool> {
+        self.video.borrow().as_ref().map(|v| v.imports())
     }
 
     /// The FBO's storage for `size`: an RGBA8 texture (the copy samples it) and a depth-stencil renderbuffer.
@@ -641,6 +652,10 @@ impl PageContext for GlesRenderingContext {
 
 impl RenderingContext for GlesRenderingContext {
     fn prepare_for_rendering(&self) {
+        // GL4: the players' newer pictures into their textures, before WebRender's frame samples them
+        if let Some(v) = self.video.borrow_mut().as_mut() {
+            v.convert(&*self.gl, self.ext.timer.as_ref());
+        }
         self.gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
         self.rendered.set(true);
         let mut t = self.times.borrow_mut();
