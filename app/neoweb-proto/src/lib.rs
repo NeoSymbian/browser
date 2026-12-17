@@ -389,7 +389,7 @@ pub enum Load {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Load(Load),
-    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
+    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`] or [`GL_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
     /// `dirty` changed since the previous frame.
     Frame {
         seq: u32,
@@ -1055,7 +1055,7 @@ impl Event {
             1 => Event::Frame {
                 seq: r.u32()?,
                 buffer: match r.u8()? {
-                    b @ (0 | 1 | SURFACE_FRAME) => b,
+                    b @ (0 | 1 | SURFACE_FRAME | GL_FRAME) => b,
                     _ => return Err(BadMessage),
                 },
                 width: r.u32()?,
@@ -1444,6 +1444,18 @@ mod tests {
                     y: 0,
                     w: 1080,
                     h: 1749,
+                },
+            },
+            Event::Frame {
+                seq: 11,
+                buffer: GL_FRAME,
+                width: 1080,
+                height: 1748,
+                dirty: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1080,
+                    h: 1748,
                 },
             },
             Event::Url("file:///c:/pages/a.html".to_string()),
