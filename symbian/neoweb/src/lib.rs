@@ -1315,12 +1315,13 @@ impl Model {
     }
 
     /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it.
-    fn page_direct(&self, ui: &BrowserApp) -> bool {
+    /// GL3: `gl`, the GPU page path may still come: it needs no first frame (the engine paints that into the buffers).
+    fn page_direct(&self, ui: &BrowserApp, gl: bool) -> bool {
         let st = ui.global::<BrowserState>();
         !self.page_refused
             && self.showing_web
             && st.get_page() == 4
-            && self.frame.is_some()
+            && (self.frame.is_some() || gl)
             && !self.live.fullscreen
             && !self.surface
             && !self.editing
@@ -2075,7 +2076,10 @@ fn run() -> Result<(), i32> {
                 ui.get_page_top_px(),
                 ui.get_page_height_px().min(ui.get_page_layout_px()),
             );
-            let want = (online && m.page_direct(&ui)).then_some(rows);
+            // GL3: an engine on the GPU gets the rows before its first frame, which otherwise comes through a read-back
+            // (300 ms a frame on the Pixel); an engine on SWGL refuses them and the surface path waits for a frame
+            let gl = !m.gl_refused && app.buffer_handles().is_some();
+            let want = (online && m.page_direct(&ui, gl)).then_some(rows);
             // GL3: the rows went with the engine (crash, restart): the buffers' rows are neoapp's again
             if m.page_gl && m.page_rows.is_none() {
                 app.set_foreign(None);
