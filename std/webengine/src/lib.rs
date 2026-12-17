@@ -300,6 +300,8 @@ fn parse(args: &[String]) -> Result<Shot, String> {
 const SWGL_ONLY: &str = "C:/neowebe.swgl";
 
 /// The rendering context: GL3's OpenGL ES one when Mesa is linked in and the GPU answers, else SWGL.
+/// shortcut: WebRender compiles its shaders as pages need them (first use stalls a frame; Mesa's cache on C: keeps
+/// them after); precache at start (`ShaderPrecacheFlags`) if the first pages stutter.
 fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
     #[cfg(gles)]
     if std::path::Path::new(SWGL_ONLY).exists() {

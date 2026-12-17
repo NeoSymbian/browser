@@ -2082,7 +2082,8 @@ fn run() -> Result<(), i32> {
                 m.page_gl = false;
             }
             if m.page_gl && m.page_rows != want {
-                // the engine's last frame stays Slint's picture until its next one comes as a frame (it sends one)
+                // shortcut: the engine's last frame stays Slint's picture until its next one comes through FRAMES (it
+                // sends one at once), a stale page for a frame or two; keep the foreign rows until that frame if it shows
                 app.set_foreign(None);
                 let _ = connection.buffers(None);
                 (m.page_rows, m.page_gl) = (None, false);
@@ -2184,6 +2185,8 @@ fn gl_page(
     let end = (top + rows.max(0)) & !1;
     let (skip, n) = (first - top, (end - first).max(0));
     connection.buffers(Some((handles, app.width as i32, (skip, first, n))))?;
+    // shortcut: FILL is a synchronous IPC from this UI thread (the engine's main loop runs the GPU copy and waits on
+    // its fence); a fence fd handed to the shell instead if it costs frames
     let fill = move |i: usize| {
         // the engine gone: the rows stay as they were (the restart takes them back)
         if let Err(e) = engine::fill(&session, i) {
