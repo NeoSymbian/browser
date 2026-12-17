@@ -36,9 +36,9 @@ use servo::{
     CreateNewWebViewRequest, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker,
     FilePicker, ImeEvent, InputEvent, InputEventId, InputEventResult, InputMethodType, JSValue,
     Key, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NamedKey, PrefValue, RenderingContext, SelectElement,
-    SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog, StorageType, StringRequest,
-    TouchEvent, TouchEventType, TouchId, TouchPointerType, UserContentManager, UserScript, WebView,
+    MouseButtonEvent, MouseMoveEvent, NamedKey, PrefValue, SelectElement, SelectElementOption,
+    SelectElementOptionOrOptgroup, SimpleDialog, StorageType, StringRequest, TouchEvent,
+    TouchEventType, TouchId, TouchPointerType, UserContentManager, UserScript, WebView,
     WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 

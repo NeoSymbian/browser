@@ -278,7 +278,10 @@ impl GlesRenderingContext {
         let glow = Arc::new(unsafe { glow::Context::from_loader_function(proc_address) });
         let renderer = gl.get_string(gl::RENDERER);
         let version = gl.get_string(gl::VERSION);
-        let extensions = (0..gl.get_integer_v(gl::NUM_EXTENSIONS).max(0) as u32)
+        let mut n = [0];
+        // SAFETY: one integer into a one-element slice
+        unsafe { gl.get_integer_v(gl::NUM_EXTENSIONS, &mut n) };
+        let extensions = (0..n[0].max(0) as u32)
             .map(|i| gl.get_string_i(gl::EXTENSIONS, i))
             .collect::<Vec<_>>()
             .join(" ");
@@ -550,7 +553,10 @@ fn compile_copy(gl: &dyn Gl) -> Result<u32, String> {
     let shader = gl.create_shader(COMPUTE_SHADER);
     gl.shader_source(shader, &[COPY_SHADER.as_bytes()]);
     gl.compile_shader(shader);
-    if gl.get_shader_iv(shader, gl::COMPILE_STATUS) == 0 {
+    let mut ok = [0];
+    // SAFETY: one integer into a one-element slice
+    unsafe { gl.get_shader_iv(shader, gl::COMPILE_STATUS, &mut ok) };
+    if ok[0] == 0 {
         let log = gl.get_shader_info_log(shader);
         gl.delete_shader(shader);
         return Err(format!("copy shader: {log}"));
@@ -559,7 +565,9 @@ fn compile_copy(gl: &dyn Gl) -> Result<u32, String> {
     gl.attach_shader(program, shader);
     gl.link_program(program);
     gl.delete_shader(shader);
-    if gl.get_program_iv(program, gl::LINK_STATUS) == 0 {
+    // SAFETY: as above
+    unsafe { gl.get_program_iv(program, gl::LINK_STATUS, &mut ok) };
+    if ok[0] == 0 {
         let log = gl.get_program_info_log(program);
         gl.delete_program(program);
         return Err(format!("copy program: {log}"));

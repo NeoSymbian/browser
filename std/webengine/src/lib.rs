@@ -35,8 +35,8 @@ use cxxrt as _;
 use dpi::PhysicalSize;
 use euclid::Scale;
 use servo::{
-    ConsoleLogLevel, EventLoopWaker, LoadStatus, PrefValue, Preferences, RenderingContext,
-    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate,
+    ConsoleLogLevel, EventLoopWaker, LoadStatus, PrefValue, Preferences, ServoBuilder, WebView,
+    WebViewBuilder, WebViewDelegate,
 };
 
 e32::main!(main);
