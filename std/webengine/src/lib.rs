@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NEOWEBE.EXE (docs browser/wb4-servo.md): Servo on NeoSymbian, rendered with SWGL.
+//! NEOWEBE.EXE (docs browser/wb4-servo.md): Servo on NeoSymbian, rendered with SWGL, or with OpenGL ES on the GPU when
+//! built with Mesa (GL3, `gles.rs`).
 //!
 //! `neowebe --shot URL OUT.png [--size WxH] [--dpr D] [--timeout SECS]` loads one page headless, waits until it is
 //! loaded and painted, writes the frame as a PNG and prints the time, frames and memory (WB4b).
@@ -15,6 +16,8 @@ unsafe extern "C" {
 }
 
 mod downloads;
+#[cfg(gles)]
+mod gles;
 mod logins;
 mod random;
 mod resources;
@@ -292,11 +295,43 @@ fn parse(args: &[String]) -> Result<Shot, String> {
     Ok(shot)
 }
 
-/// Servo with our prefs, profile folder and a SWGL context of `size`, woken through `waker`.
+/// GL3: OpenGL ES on the GPU unless this file exists (or the GPU can't: QEMU `virt`); else SWGL.
+#[cfg(gles)]
+const SWGL_ONLY: &str = "C:/neowebe.swgl";
+
+/// The rendering context: GL3's OpenGL ES one when Mesa is linked in and the GPU answers, else SWGL.
+fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
+    #[cfg(gles)]
+    if std::path::Path::new(SWGL_ONLY).exists() {
+        println!("neowebe: renderer swgl (setting)");
+    } else {
+        // Mesa's messages on the debug log (neodrm's syslog), unless asked otherwise
+        if std::env::var_os("MESA_LOG").is_none() {
+            // SAFETY: the engine's start, before Servo's threads exist (the IPC thread reads no environment)
+            unsafe { std::env::set_var("MESA_LOG", "syslog") };
+        }
+        let t = std::time::Instant::now();
+        match gles::GlesRenderingContext::new(size) {
+            Ok(c) => {
+                println!(
+                    "neowebe: renderer gles ({}) in {} ms",
+                    c.renderer(),
+                    t.elapsed().as_millis()
+                );
+                return Rc::new(c);
+            }
+            Err(e) => println!("neowebe: renderer gles failed: {e}; swgl"),
+        }
+    }
+    println!("neowebe: renderer swgl");
+    Rc::new(swgl::SwglRenderingContext::new(size))
+}
+
+/// Servo with our prefs, profile folder and a rendering context of `size`, woken through `waker`.
 pub(crate) fn start_servo(
     size: PhysicalSize<u32>,
     waker: &Waker,
-) -> (servo::Servo, Rc<swgl::SwglRenderingContext>) {
+) -> (servo::Servo, Rc<dyn swgl::PageContext>) {
     // the TLS provider: only the first call installs it
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut prefs = Preferences::default();
@@ -326,7 +361,7 @@ pub(crate) fn start_servo(
     file_prefs(&mut prefs);
     prefs.user_agent = MOBILE_AGENT.into();
     prefs.user_agent_overrides = AGENT_OVERRIDES.into();
-    let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
+    let ctx = rendering_context(size);
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
     let config_dir = std::path::PathBuf::from(CONFIG_DIR);
@@ -396,6 +431,7 @@ fn shot(s: Shot) -> Result<String, String> {
         servo.spin_event_loop();
         if state.frame_ready.replace(false) {
             webview.paint();
+            ctx.painted();
             ctx.present();
             frames += 1;
             last_frame = Instant::now();

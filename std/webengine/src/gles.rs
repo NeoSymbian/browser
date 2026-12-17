@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: Apache-2.0
+//! GL3 (docs hardware/gpu-mesa.md): Servo's `RenderingContext` over OpenGL ES 3.1 on the phone's Adreno, Mesa's
+//! freedreno linked in statically (with neodrm over the NeoGpu LDD; built only when `NEOMESA_DIR` names the archives,
+//! `build.rs`). WebRender takes its GL path and draws every frame into an FBO of the engine's own (a texture, rows
+//! bottom-up as GL has them). From there a frame reaches NEOWEB in one of two ways:
+//! - **FRAMES:** `glReadPixels` into the frame chunk (what SWGL's `copy_frame` does; the CPU reads GPU memory, slow);
+//! - **the GPU page path** (protocol 1.12): a compute shader copies the frame into the page rows of one of NEOWEB's
+//!   neoui 1.26 buffers (imported through `GL_EXT_memory_object_fd`; the kernel's GEM_IMPORT maps the display's
+//!   chunk), which the display scans out with no copy. A6xx render targets need a 64-byte row pitch and the phone's
+//!   rows are 4320 bytes, so WebRender can't draw into the buffer itself: the copy writes it as a storage buffer.
+//!
+//! The engine picks it at start unless the file `C:/neowebe.swgl` exists; any failure (no GPU on QEMU `virt`, EGL or a
+//! shader) falls back to SWGL.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{CString, c_char, c_void};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use gleam::gl::{self, Gl, GlesFns};
+use servo::{DeviceIntRect, RenderingContext, RgbaImage};
+use webrender::api::units::DeviceIntSize;
+
+use crate::swgl::{PageContext, Target};
+
+const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+const EGL_OPENGL_ES_API: u32 = 0x30A0;
+const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
+const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
+const EGL_NONE: i32 = 0x3038;
+
+const SHADER_STORAGE_BUFFER: u32 = 0x90D2;
+const COMPUTE_SHADER: u32 = 0x91B9;
+const ALL_BARRIER_BITS: u32 = 0xFFFF_FFFF;
+const HANDLE_TYPE_OPAQUE_FD: u32 = 0x9586;
+const TIME_ELAPSED: u32 = 0x88BF;
+const QUERY_RESULT: u32 = 0x8866;
+const QUERY_RESULT_AVAILABLE: u32 = 0x8867;
+const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const SYNC_FLUSH_COMMANDS_BIT: u32 = 0x1;
+const ALREADY_SIGNALED: u32 = 0x911A;
+const CONDITION_SATISFIED: u32 = 0x911C;
+
+unsafe extern "C" {
+    fn eglGetPlatformDisplay(
+        platform: u32,
+        native: *mut c_void,
+        attribs: *const isize,
+    ) -> *mut c_void;
+    fn eglInitialize(dpy: *mut c_void, major: *mut i32, minor: *mut i32) -> u32;
+    fn eglBindAPI(api: u32) -> u32;
+    fn eglCreateContext(
+        dpy: *mut c_void,
+        config: *mut c_void,
+        share: *mut c_void,
+        attribs: *const i32,
+    ) -> *mut c_void;
+    fn eglMakeCurrent(
+        dpy: *mut c_void,
+        draw: *mut c_void,
+        read: *mut c_void,
+        ctx: *mut c_void,
+    ) -> u32;
+    fn eglGetProcAddress(name: *const c_char) -> *const c_void;
+    fn eglGetError() -> i32;
+    fn eglDestroyContext(dpy: *mut c_void, ctx: *mut c_void) -> u32;
+    fn eglTerminate(dpy: *mut c_void) -> u32;
+    /// fork/mesa neosymbian/neodrm: a prime fd for a chunk handle, which it takes over
+    fn neodrm_prime_fd_from_chunk(chunk: i32) -> i32;
+}
+
+/// P.I.P.S. lacks `sync()`; Mesa's ddebug hang report calls it.
+#[unsafe(no_mangle)]
+pub extern "C" fn sync() {}
+
+fn proc_address(name: &str) -> *const c_void {
+    let Ok(c) = CString::new(name) else {
+        return std::ptr::null();
+    };
+    // SAFETY: a NUL-terminated name; Mesa answers every GL entry point (EGL_KHR_get_all_proc_addresses)
+    unsafe { eglGetProcAddress(c.as_ptr()) }
+}
+
+/// GLES 3.1 calls and extensions gleam 0.15 doesn't have.
+struct Ext {
+    create_memory_objects: unsafe extern "C" fn(i32, *mut u32),
+    delete_memory_objects: unsafe extern "C" fn(i32, *const u32),
+    import_memory_fd: unsafe extern "C" fn(u32, u64, u32, i32),
+    buffer_storage_mem: unsafe extern "C" fn(u32, isize, u32, u64),
+    dispatch_compute: unsafe extern "C" fn(u32, u32, u32),
+    memory_barrier: unsafe extern "C" fn(u32),
+    bind_buffer_range: unsafe extern "C" fn(u32, u32, u32, isize, isize),
+    fence_sync: unsafe extern "C" fn(u32, u32) -> *const c_void,
+    client_wait_sync: unsafe extern "C" fn(*const c_void, u32, u64) -> u32,
+    delete_sync: unsafe extern "C" fn(*const c_void),
+    /// GL_EXT_disjoint_timer_query: the GPU time of a paint (`None` without it)
+    timer: Option<Timer>,
+}
+
+struct Timer {
+    gen_queries: unsafe extern "C" fn(i32, *mut u32),
+    begin_query: unsafe extern "C" fn(u32, u32),
+    end_query: unsafe extern "C" fn(u32),
+    get_uiv: unsafe extern "C" fn(u32, u32, *mut u32),
+    get_ui64v: unsafe extern "C" fn(u32, u32, *mut u64),
+}
+
+macro_rules! load {
+    ($name:literal) => {{
+        let p = proc_address($name);
+        if p.is_null() {
+            return Err(concat!("no ", $name).to_string());
+        }
+        // SAFETY: Mesa's entry point of that name, whose C signature the field declares
+        unsafe { std::mem::transmute::<*const c_void, _>(p) }
+    }};
+}
+
+impl Ext {
+    fn load(extensions: &str) -> Result<Self, String> {
+        let timer = if extensions.contains("GL_EXT_disjoint_timer_query") {
+            Some(Timer {
+                gen_queries: load!("glGenQueriesEXT"),
+                begin_query: load!("glBeginQueryEXT"),
+                end_query: load!("glEndQueryEXT"),
+                get_uiv: load!("glGetQueryObjectuivEXT"),
+                get_ui64v: load!("glGetQueryObjectui64vEXT"),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            create_memory_objects: load!("glCreateMemoryObjectsEXT"),
+            delete_memory_objects: load!("glDeleteMemoryObjectsEXT"),
+            import_memory_fd: load!("glImportMemoryFdEXT"),
+            buffer_storage_mem: load!("glBufferStorageMemEXT"),
+            dispatch_compute: load!("glDispatchCompute"),
+            memory_barrier: load!("glMemoryBarrier"),
+            bind_buffer_range: load!("glBindBufferRange"),
+            fence_sync: load!("glFenceSync"),
+            client_wait_sync: load!("glClientWaitSync"),
+            delete_sync: load!("glDeleteSync"),
+            timer,
+        })
+    }
+}
+
+/// The copy into NEOWEB's buffers: one invocation a pixel, the FBO's row `fbo_h - 1 - skip - y` into buffer row `y`
+/// of the bound range, as XRGB8888 (`0x00RRGGBB`).
+const COPY_SHADER: &str = "#version 310 es
+layout(local_size_x = 64, local_size_y = 1) in;
+layout(std430, binding = 0) writeonly buffer Rows { uint px[]; };
+uniform highp sampler2D src;
+uniform ivec4 geo; // width, rows, stride (pixels), the FBO row of buffer row 0
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= geo.x || p.y >= geo.y) return;
+    uvec4 c = uvec4(texelFetch(src, ivec2(p.x, geo.w - p.y), 0) * 255.0 + 0.5);
+    px[p.y * geo.z + p.x] = (c.r << 16) | (c.g << 8) | c.b;
+}
+";
+
+/// NEOWEB's buffers on the GPU page path.
+struct Page {
+    /// per index: the GL buffer over the imported chunk and its memory object
+    bufs: Vec<Option<(u32, u32)>>,
+    /// pixels a row
+    width: usize,
+    /// the page rows above the first one written (0 or 1: the written rows start on an even buffer row)
+    skip: usize,
+    top: usize,
+    rows: usize,
+}
+
+/// Paint and copy timing, every 2 s on the debug log (GL3's numbers for the Pixel).
+#[derive(Default)]
+struct Times {
+    since: Option<Instant>,
+    paints: u32,
+    gpu_ns: u64,
+    gpu_n: u32,
+    fills: u32,
+    fill: Duration,
+    reads: u32,
+    read: Duration,
+    /// a paint's query: begun (until the paint ends), then ended (until its result is read); spare names
+    open: Option<u32>,
+    pending: Option<u32>,
+    free: Vec<u32>,
+}
+
+pub struct GlesRenderingContext {
+    dpy: *mut c_void,
+    egl: *mut c_void,
+    gl: Rc<dyn Gl>,
+    glow: Arc<glow::Context>,
+    ext: Ext,
+    renderer: String,
+    size: Cell<PhysicalSize<u32>>,
+    fbo: u32,
+    /// the FBO's colour texture and depth-stencil renderbuffer (made again on a resize)
+    color: Cell<u32>,
+    depth: Cell<u32>,
+    /// WebRender rendered since `dirty` was last asked
+    rendered: Cell<bool>,
+    copy: u32,
+    copy_src: i32,
+    copy_geo: i32,
+    page: RefCell<Option<Page>>,
+    times: RefCell<Times>,
+}
+
+impl GlesRenderingContext {
+    /// EGL on Mesa's surfaceless platform, a GLES 3.1 context, the FBO and the copy shader.
+    pub fn new(size: PhysicalSize<u32>) -> Result<Self, String> {
+        // SAFETY: plain EGL calls; every pointer argument is null or an attribute list ending in EGL_NONE
+        let (dpy, egl) = unsafe {
+            let dpy = eglGetPlatformDisplay(
+                EGL_PLATFORM_SURFACELESS_MESA,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            let (mut major, mut minor) = (0, 0);
+            if dpy.is_null() || eglInitialize(dpy, &mut major, &mut minor) == 0 {
+                return Err(format!("eglInitialize: {:#x}", eglGetError()));
+            }
+            if eglBindAPI(EGL_OPENGL_ES_API) == 0 {
+                eglTerminate(dpy);
+                return Err(format!("eglBindAPI: {:#x}", eglGetError()));
+            }
+            let attribs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_MINOR_VERSION,
+                1,
+                EGL_NONE,
+            ];
+            // EGL_NO_CONFIG_KHR: a context for FBOs only (EGL_KHR_no_config_context)
+            let egl = eglCreateContext(
+                dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                attribs.as_ptr(),
+            );
+            if egl.is_null() {
+                let e = eglGetError();
+                eglTerminate(dpy);
+                return Err(format!("eglCreateContext: {e:#x}"));
+            }
+            if eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), egl) == 0 {
+                let e = eglGetError();
+                eglDestroyContext(dpy, egl);
+                eglTerminate(dpy);
+                return Err(format!("eglMakeCurrent: {e:#x}"));
+            }
+            (dpy, egl)
+        };
+        let fail = |e: String| {
+            // SAFETY: the display and context made above, current on this thread
+            unsafe {
+                eglMakeCurrent(
+                    dpy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                eglDestroyContext(dpy, egl);
+                eglTerminate(dpy);
+            }
+            e
+        };
+        // SAFETY: the loader answers Mesa's GLES entry points, which match gleam's and glow's C signatures
+        let gl: Rc<dyn Gl> = unsafe { GlesFns::load_with(proc_address) };
+        let glow = Arc::new(unsafe { glow::Context::from_loader_function(proc_address) });
+        let renderer = gl.get_string(gl::RENDERER);
+        let version = gl.get_string(gl::VERSION);
+        let extensions = (0..gl.get_integer_v(gl::NUM_EXTENSIONS).max(0) as u32)
+            .map(|i| gl.get_string_i(gl::EXTENSIONS, i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("neowebe: gles {renderer}, {version}");
+        let ext = Ext::load(&extensions).map_err(&fail)?;
+        let copy = compile_copy(&*gl).map_err(&fail)?;
+        let this = Self {
+            dpy,
+            egl,
+            copy_src: gl.get_uniform_location(copy, "src"),
+            copy_geo: gl.get_uniform_location(copy, "geo"),
+            fbo: gl.gen_framebuffers(1)[0],
+            gl,
+            glow,
+            ext,
+            renderer,
+            size: Cell::new(size),
+            color: Cell::new(0),
+            depth: Cell::new(0),
+            rendered: Cell::new(false),
+            copy,
+            page: RefCell::new(None),
+            times: RefCell::new(Times::default()),
+        };
+        this.storage(size).map_err(&fail)?;
+        Ok(this)
+    }
+
+    pub fn renderer(&self) -> &str {
+        &self.renderer
+    }
+
+    /// The FBO's storage for `size`: an RGBA8 texture (the copy samples it) and a depth-stencil renderbuffer.
+    fn storage(&self, size: PhysicalSize<u32>) -> Result<(), String> {
+        let gl = &self.gl;
+        let (w, h) = (size.width.max(1) as i32, size.height.max(1) as i32);
+        if self.color.get() != 0 {
+            gl.delete_textures(&[self.color.get()]);
+            gl.delete_renderbuffers(&[self.depth.get()]);
+        }
+        let color = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, color);
+        gl.tex_storage_2d(gl::TEXTURE_2D, 1, gl::RGBA8, w, h);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+        gl.bind_texture(gl::TEXTURE_2D, 0);
+        let depth = gl.gen_renderbuffers(1)[0];
+        gl.bind_renderbuffer(gl::RENDERBUFFER, depth);
+        gl.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH24_STENCIL8, w, h);
+        gl.bind_renderbuffer(gl::RENDERBUFFER, 0);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        gl.framebuffer_texture_2d(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::TEXTURE_2D,
+            color,
+            0,
+        );
+        gl.framebuffer_renderbuffer(
+            gl::FRAMEBUFFER,
+            gl::DEPTH_STENCIL_ATTACHMENT,
+            gl::RENDERBUFFER,
+            depth,
+        );
+        let status = gl.check_frame_buffer_status(gl::FRAMEBUFFER);
+        self.color.set(color);
+        self.depth.set(depth);
+        if status != gl::FRAMEBUFFER_COMPLETE {
+            return Err(format!("FBO {w}x{h}: status {status:#x}"));
+        }
+        gl.clear_color(1.0, 1.0, 1.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        Ok(())
+    }
+
+    /// GL3's `func::BUFFERS`: NEOWEB's buffer `index` of `count` (a chunk handle this takes over), `width` pixels a
+    /// row; the page goes into buffer rows `top..top + rows`, from its row `skip`. Index 0 drops the buffers held.
+    pub fn import(
+        &self,
+        index: usize,
+        count: usize,
+        chunk: i32,
+        width: usize,
+        (skip, top, rows): (usize, usize, usize),
+    ) -> Result<(), String> {
+        if index == 0 {
+            self.end();
+        }
+        let mut page = self.page.borrow_mut();
+        let p = page.get_or_insert_with(|| Page {
+            bufs: vec![None; count],
+            width,
+            skip,
+            top,
+            rows,
+        });
+        if index >= p.bufs.len() || (p.width, p.skip, p.top, p.rows) != (width, skip, top, rows) {
+            // SAFETY: the handle is ours to close (taken over)
+            unsafe { neodrm_prime_fd_from_chunk(chunk) };
+            return Err("buffers out of order".into());
+        }
+        let bytes = ((top + rows) * width * 4) as isize;
+        // SAFETY: neodrm takes the handle over; the fd is Mesa's once imported (it closes it)
+        let fd = unsafe { neodrm_prime_fd_from_chunk(chunk) };
+        if fd < 0 {
+            return Err(format!("prime fd: {fd}"));
+        }
+        let gl = &self.gl;
+        let _ = gl.get_error();
+        let mut mem = 0;
+        let buf = gl.gen_buffers(1)[0];
+        // SAFETY: the extension calls with a live memory object and buffer name
+        unsafe {
+            (self.ext.create_memory_objects)(1, &mut mem);
+            (self.ext.import_memory_fd)(mem, bytes as u64, HANDLE_TYPE_OPAQUE_FD, fd);
+            gl.bind_buffer(SHADER_STORAGE_BUFFER, buf);
+            (self.ext.buffer_storage_mem)(SHADER_STORAGE_BUFFER, bytes, mem, 0);
+            gl.bind_buffer(SHADER_STORAGE_BUFFER, 0);
+        }
+        let e = gl.get_error();
+        if e != gl::NO_ERROR {
+            gl.delete_buffers(&[buf]);
+            // SAFETY: the memory object made above
+            unsafe { (self.ext.delete_memory_objects)(1, &mem) };
+            return Err(format!("import buffer {index}: GL error {e:#x}"));
+        }
+        p.bufs[index] = Some((buf, mem));
+        Ok(())
+    }
+
+    /// The GPU page path ends: NEOWEB's buffers are let go.
+    pub fn end(&self) {
+        if let Some(p) = self.page.borrow_mut().take() {
+            for (buf, mem) in p.bufs.into_iter().flatten() {
+                self.gl.delete_buffers(&[buf]);
+                // SAFETY: a memory object this made
+                unsafe { (self.ext.delete_memory_objects)(1, &mem) };
+            }
+        }
+    }
+
+    /// Whether NEOWEB's buffers are in (all of them).
+    pub fn has_page(&self) -> bool {
+        self.page
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.bufs.iter().all(Option::is_some))
+    }
+
+    /// GL3's `func::FILL`: the newest frame into buffer `index`'s page rows, in memory when this returns.
+    pub fn fill(&self, index: usize) -> Result<(), String> {
+        let t = Instant::now();
+        let page = self.page.borrow();
+        let p = page.as_ref().ok_or("no buffers")?;
+        let (buf, _) = p
+            .bufs
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or("no such buffer")?;
+        let size = self.size.get();
+        let w = (size.width as usize).min(p.width);
+        let rows = p.rows.min((size.height as usize).saturating_sub(p.skip));
+        let gl = &self.gl;
+        let stride = p.width * 4;
+        gl.use_program(self.copy);
+        gl.active_texture(gl::TEXTURE0);
+        gl.bind_texture(gl::TEXTURE_2D, self.color.get());
+        gl.uniform_1i(self.copy_src, 0);
+        // GL's rows are bottom-up: buffer row 0 is the FBO's row h - 1 - skip
+        gl.uniform_4i(
+            self.copy_geo,
+            w as i32,
+            rows as i32,
+            p.width as i32,
+            size.height as i32 - 1 - p.skip as i32,
+        );
+        // SAFETY: GLES 3.1 calls on the buffer imported for `index`; the range lies inside its storage
+        let done = unsafe {
+            (self.ext.bind_buffer_range)(
+                SHADER_STORAGE_BUFFER,
+                0,
+                buf,
+                (p.top * stride) as isize,
+                (rows.max(1) * stride) as isize,
+            );
+            if rows > 0 && w > 0 {
+                (self.ext.dispatch_compute)(w.div_ceil(64) as u32, rows as u32, 1);
+            }
+            (self.ext.memory_barrier)(ALL_BARRIER_BITS);
+            let sync = (self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0);
+            // the display reads the buffer once NEOWEB presents it: the copy must be in memory by then
+            let r = (self.ext.client_wait_sync)(sync, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+            (self.ext.delete_sync)(sync);
+            (self.ext.bind_buffer_range)(SHADER_STORAGE_BUFFER, 0, 0, 0, 0);
+            r
+        };
+        gl.bind_texture(gl::TEXTURE_2D, 0);
+        gl.use_program(0);
+        let mut times = self.times.borrow_mut();
+        times.fills += 1;
+        times.fill += t.elapsed();
+        if done != ALREADY_SIGNALED && done != CONDITION_SATISFIED {
+            return Err(format!("copy fence: {done:#x}"));
+        }
+        Ok(())
+    }
+
+    /// The timing line, every 2 s while frames come.
+    pub fn report(&self) {
+        let mut t = self.times.borrow_mut();
+        let Some(since) = t.since else { return };
+        let span = since.elapsed();
+        if span < Duration::from_secs(2) {
+            return;
+        }
+        let avg = |d: Duration, n: u32| d.as_micros() as f64 / 1000.0 / n.max(1) as f64;
+        let gpu = if t.gpu_n > 0 {
+            format!("{:.1}", t.gpu_ns as f64 / 1e6 / t.gpu_n as f64)
+        } else {
+            "-".into()
+        };
+        println!(
+            "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, fill {} avg {:.1} ms, read {} avg {:.1} ms",
+            t.paints,
+            span.as_millis(),
+            t.paints as f64 / span.as_secs_f64(),
+            t.fills,
+            avg(t.fill, t.fills),
+            t.reads,
+            avg(t.read, t.reads),
+        );
+        let (open, pending, free) = (t.open.take(), t.pending.take(), std::mem::take(&mut t.free));
+        *t = Times {
+            open,
+            pending,
+            free,
+            ..Times::default()
+        };
+    }
+
+    /// The last paint's GPU time, if its query has a result; the query goes back to the free list.
+    fn collect(&self, t: &mut Times) {
+        let (Some(timer), Some(q)) = (&self.ext.timer, t.pending) else {
+            return;
+        };
+        let mut ready = 0;
+        // SAFETY: a query this made, ended
+        unsafe { (timer.get_uiv)(q, QUERY_RESULT_AVAILABLE, &mut ready) };
+        if ready != 0 {
+            let mut ns = 0u64;
+            // SAFETY: as above
+            unsafe { (timer.get_ui64v)(q, QUERY_RESULT, &mut ns) };
+            t.gpu_ns += ns;
+            t.gpu_n += 1;
+            t.pending = None;
+            t.free.push(q);
+        }
+    }
+}
+
+/// The copy program, or why it didn't build.
+fn compile_copy(gl: &dyn Gl) -> Result<u32, String> {
+    let shader = gl.create_shader(COMPUTE_SHADER);
+    gl.shader_source(shader, &[COPY_SHADER.as_bytes()]);
+    gl.compile_shader(shader);
+    if gl.get_shader_iv(shader, gl::COMPILE_STATUS) == 0 {
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        return Err(format!("copy shader: {log}"));
+    }
+    let program = gl.create_program();
+    gl.attach_shader(program, shader);
+    gl.link_program(program);
+    gl.delete_shader(shader);
+    if gl.get_program_iv(program, gl::LINK_STATUS) == 0 {
+        let log = gl.get_program_info_log(program);
+        gl.delete_program(program);
+        return Err(format!("copy program: {log}"));
+    }
+    Ok(program)
+}
+
+impl PageContext for GlesRenderingContext {
+    /// SURFACE's rows (WB9b) are SwCompositor's: the engine refuses that path (`composites` is false).
+    fn set_target(&self, _: Option<Target>) {}
+
+    fn dirty(&self) -> Option<DeviceIntRect> {
+        // WebRender's GL path draws whole frames (buffer age 0)
+        self.rendered
+            .take()
+            .then(|| DeviceIntRect::from_size(self.size2d().to_i32()))
+    }
+
+    fn copy_frame(
+        &self,
+        dst: *mut u8,
+        dst_stride: usize,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(u32, u32)> {
+        let t = Instant::now();
+        let size = self.size.get();
+        let (w, h) = (size.width.min(max_w), size.height.min(max_h));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let gl = &self.gl;
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.fbo);
+        // rows bottom-up: the last one first into `dst`, then each row put in its place
+        let pixels = gl.read_pixels(
+            0,
+            (size.height - h) as i32,
+            w as i32,
+            h as i32,
+            gl::RGBA,
+            gl::UNSIGNED_BYTE,
+        );
+        if pixels.len() < (w * h * 4) as usize {
+            return None;
+        }
+        let row = w as usize * 4;
+        for y in 0..h as usize {
+            let src = &pixels[(h as usize - 1 - y) * row..][..row];
+            // SAFETY: dst holds max_h rows of dst_stride >= 4 * max_w bytes (the frame chunk's buffer)
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(y * dst_stride), row) };
+        }
+        let mut times = self.times.borrow_mut();
+        times.reads += 1;
+        times.read += t.elapsed();
+        Some((w, h))
+    }
+
+    fn painted(&self) {
+        let mut t = self.times.borrow_mut();
+        if let (Some(timer), Some(q)) = (&self.ext.timer, t.open.take()) {
+            // SAFETY: the query begun in prepare_for_rendering
+            unsafe { (timer.end_query)(TIME_ELAPSED) };
+            t.pending = Some(q);
+        }
+    }
+
+    fn gpu(&self) -> Option<&GlesRenderingContext> {
+        Some(self)
+    }
+}
+
+impl RenderingContext for GlesRenderingContext {
+    fn prepare_for_rendering(&self) {
+        self.gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        self.rendered.set(true);
+        let mut t = self.times.borrow_mut();
+        t.since.get_or_insert_with(Instant::now);
+        t.paints += 1;
+        // the GPU time of this paint, if the last one's query is back
+        self.collect(&mut t);
+        if let Some(timer) = &self.ext.timer
+            && t.open.is_none()
+            && t.pending.is_none()
+        {
+            let q = t.free.pop().unwrap_or_else(|| {
+                let mut q = 0;
+                // SAFETY: one name into q
+                unsafe { (timer.gen_queries)(1, &mut q) };
+                q
+            });
+            // SAFETY: a query name of ours, no other TIME_ELAPSED query active
+            unsafe { (timer.begin_query)(TIME_ELAPSED, q) };
+            t.open = Some(q);
+        }
+    }
+
+    fn read_to_image(&self, rect: DeviceIntRect) -> Option<RgbaImage> {
+        let size = self.size.get();
+        let (w, h) = (size.width as usize, size.height as usize);
+        let mut all = vec![0u8; w * h * 4];
+        self.copy_frame(all.as_mut_ptr(), w * 4, size.width, size.height)?;
+        let r = rect.intersection(&DeviceIntRect::from_size(DeviceIntSize::new(
+            w as i32, h as i32,
+        )))?;
+        let (x, rw) = (r.min.x as usize, r.width() as usize);
+        let out = (r.min.y as usize..r.max.y as usize)
+            .flat_map(|y| &all[(y * w + x) * 4..(y * w + x + rw) * 4])
+            .copied()
+            .collect();
+        RgbaImage::from_raw(rw as u32, r.height() as u32, out)
+    }
+
+    fn size(&self) -> PhysicalSize<u32> {
+        self.size.get()
+    }
+
+    fn resize(&self, size: PhysicalSize<u32>) {
+        if size != self.size.get() {
+            self.size.set(size);
+            if let Err(e) = self.storage(size) {
+                println!("neowebe: gles resize: {e}");
+            }
+        }
+    }
+
+    fn present(&self) {}
+
+    fn make_current(&self) -> Result<(), surfman::Error> {
+        // SAFETY: the display and context this owns
+        let ok = unsafe {
+            eglMakeCurrent(
+                self.dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.egl,
+            )
+        };
+        if ok == 0 {
+            return Err(surfman::Error::Failed);
+        }
+        Ok(())
+    }
+
+    fn gleam_gl_api(&self) -> Rc<dyn Gl> {
+        self.gl.clone()
+    }
+
+    fn glow_gl_api(&self) -> Arc<glow::Context> {
+        self.glow.clone()
+    }
+}
+
+impl Drop for GlesRenderingContext {
+    fn drop(&mut self) {
+        self.end();
+        // SAFETY: the display and context this made
+        unsafe {
+            eglMakeCurrent(
+                self.dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            eglDestroyContext(self.dpy, self.egl);
+            eglTerminate(self.dpy);
+        }
+    }
+}

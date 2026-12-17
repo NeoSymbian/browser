@@ -8,6 +8,7 @@ mod engine;
 mod library;
 mod owner;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -20,7 +21,7 @@ use e32::ipc::TIpcArgs;
 use e32::rt::{self, Either};
 use e32::sys::TPtr8;
 use engine::{Connection, Update};
-use neoapp::{App, AppEvent, Page, Query};
+use neoapp::{App, AppEvent, Foreign, Page, Query};
 use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
 use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
@@ -30,8 +31,8 @@ use neoweb_core::{
     Header, LiveTab, START, Security, count_label, media, safety, site, site_letter, start,
 };
 use neoweb_proto::{
-    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME, SelectItem,
-    SelectOp, TouchKind,
+    Command, DialogKind, Event, GL_FRAME, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME,
+    SelectItem, SelectOp, TouchKind,
 };
 use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
@@ -133,6 +134,10 @@ struct Model {
     page_rows: Option<(i32, i32)>,
     page_want: Option<((i32, i32), u64)>,
     page_refused: bool,
+    /// GL3: `page_rows` are the engine's GPU page path (its frames copied on the GPU into neoapp's 1.26 buffers, which
+    /// the display scans out), not the surface's; the engine has no such path (it draws with SWGL)
+    page_gl: bool,
+    gl_refused: bool,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -1840,7 +1845,7 @@ fn run() -> Result<(), i32> {
                 Either::Right(Either::Left(update)) => {
                     result = update.and_then(|update| match update {
                         Update::Connected => {
-                            (m.page_rows, m.page_refused) = (None, false);
+                            (m.page_rows, m.page_refused, m.gl_refused) = (None, false, false);
                             let size = resize(&app, &ui);
                             connection.send(size.clone())?;
                             m.sent = Some(size);
@@ -1893,6 +1898,18 @@ fn run() -> Result<(), i32> {
                                         rows_sample(t.pixels(), stride, w, h)
                                     );
                                 }
+                            }
+                            connection.send(Command::FrameShown { seq })
+                        }
+                        // GL3: a new page frame in the engine's GPU buffer: neoapp fills a buffer with it and presents
+                        // it at the next draw
+                        Update::Event(Event::Frame {
+                            seq,
+                            buffer: GL_FRAME,
+                            ..
+                        }) => {
+                            if m.page_gl {
+                                app.foreign_changed();
                             }
                             connection.send(Command::FrameShown { seq })
                         }
@@ -2059,6 +2076,17 @@ fn run() -> Result<(), i32> {
                 ui.get_page_height_px().min(ui.get_page_layout_px()),
             );
             let want = (online && m.page_direct(&ui)).then_some(rows);
+            // GL3: the rows went with the engine (crash, restart): the buffers' rows are neoapp's again
+            if m.page_gl && m.page_rows.is_none() {
+                app.set_foreign(None);
+                m.page_gl = false;
+            }
+            if m.page_gl && m.page_rows != want {
+                // the engine's last frame stays Slint's picture until its next one comes as a frame (it sends one)
+                app.set_foreign(None);
+                let _ = connection.buffers(None);
+                (m.page_rows, m.page_gl) = (None, false);
+            }
             if m.page_rows.is_some() && m.page_rows != want {
                 let _ = connection.surface(None);
                 if let Some((top, n)) = m.page_rows.take()
@@ -2105,6 +2133,24 @@ fn run() -> Result<(), i32> {
                 stats.add(copy, us_since(t));
             }
             // the rows go to the engine after Slint's last drawing there, once they held still (a whole frame comes)
+            // GL3: on a 1.26 shell with an engine on the GPU, the rows are the engine's in every buffer (no copy at all)
+            if m.page_rows.is_none()
+                && !m.gl_refused
+                && let Some((r, since)) = m.page_want
+                && now - since >= SETTLE_MS
+                && let Some(handles) = app.buffer_handles()
+                && let Some(session) = connection.session()
+            {
+                match gl_page(&app, &connection, &handles, session, r) {
+                    Ok(()) => (m.page_rows, m.page_gl) = (Some(r), true),
+                    Err(e) => {
+                        dprintln!("neoweb: gpu page path {}", e);
+                        let _ = connection.buffers(None);
+                        m.gl_refused = e == e32::sys::err::KERR_NOT_SUPPORTED;
+                        m.page_want = None;
+                    }
+                }
+            }
             if m.page_rows.is_none()
                 && let Some((r @ (top, n), since)) = m.page_want
                 && now - since >= SETTLE_MS
@@ -2121,6 +2167,38 @@ fn run() -> Result<(), i32> {
             }
         }
     })
+}
+
+/// GL3: hand the engine neoapp's buffers for the page rows `(top, rows)` and make those rows the engine's in neoapp.
+/// The rows written start and end on even buffer rows (two 4320-byte rows are whole 64-byte cache lines, so Slint's
+/// lines and the GPU's never share one); an odd top row stays Slint's (shortcut: a 1-pixel seam above the page until
+/// the chrome's height is even).
+fn gl_page(
+    app: &App,
+    connection: &Connection,
+    handles: &[i32],
+    session: Rc<e32::ipc::Session>,
+    (top, rows): (i32, i32),
+) -> Result<(), i32> {
+    let first = (top + 1) & !1;
+    let end = (top + rows.max(0)) & !1;
+    let (skip, n) = (first - top, (end - first).max(0));
+    connection.buffers(Some((handles, app.width as i32, (skip, first, n))))?;
+    let fill = move |i: usize| {
+        // the engine gone: the rows stay as they were (the restart takes them back)
+        if let Err(e) = engine::fill(&session, i) {
+            dprintln!("neoweb: fill {} {}", i, e);
+        }
+        Ok(())
+    };
+    let foreign = Foreign {
+        rows: (first as usize, n as usize),
+        fill: Box::new(fill),
+    };
+    if !app.set_foreign(Some(foreign)) {
+        return Err(e32::sys::err::KERR_NOT_SUPPORTED);
+    }
+    Ok(())
 }
 
 /// WB9b's check that the engine's frames are in the rows: every 61st pixel of `h` rows `w` wide (`stride` apart),

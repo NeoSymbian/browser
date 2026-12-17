@@ -59,6 +59,9 @@ async fn start_server() -> Result<Session, i32> {
     Err(err::KERR_TIMED_OUT)
 }
 
+/// GL3: the buffers' handles, their width in pixels and `(skip, top, rows)` (see [`Engine::buffers`]).
+pub type GlTarget<'a> = (&'a [i32], i32, (i32, i32, i32));
+
 pub struct Engine {
     session: Rc<Session>,
     chunk: Chunk,
@@ -142,6 +145,41 @@ impl Engine {
         }
         e32::dprintln!("neoweb: -> Surface {:?}", target.map(|t| (t.1, t.2, t.3)));
         self.session.send_receive(func::SURFACE, &args).map(|_| ())
+    }
+
+    /// GL3's GPU page path ([`func::BUFFERS`]): NEOWEB's neoui 1.26 buffers (chunk handles, `width` pixels a row) for
+    /// the engine's page frames, written into buffer rows `top..top + rows` from page row `skip`; `None` ends it.
+    pub fn buffers(&self, target: Option<GlTarget<'_>>) -> Result<(), i32> {
+        let Some((handles, width, (skip, top, rows))) = target else {
+            let mut args = TIpcArgs::new();
+            args.int(0, 0).int(1, 0);
+            e32::dprintln!("neoweb: -> Buffers off");
+            return self.session.send_receive(func::BUFFERS, &args).map(|_| ());
+        };
+        e32::dprintln!(
+            "neoweb: -> Buffers {} rows {}+{} skip {}",
+            handles.len(),
+            top,
+            rows,
+            skip
+        );
+        for (i, &h) in handles.iter().enumerate() {
+            let mut args = TIpcArgs::new();
+            args.handle(0, h)
+                .int(
+                    1,
+                    neoweb_proto::buffers_arg(i as u8, handles.len() as u8, skip as u8),
+                )
+                .int(2, width)
+                .int(3, top & 0xffff | rows << 16);
+            self.session.send_receive(func::BUFFERS, &args)?;
+        }
+        Ok(())
+    }
+
+    /// GL3: the engine's session, for neoapp's fill callback ([`fill`]).
+    pub fn session(&self) -> Rc<Session> {
+        self.session.clone()
     }
 
     /// Copy a published frame while its buffer is held. The caller returns it with FrameShown after installing the image.
@@ -355,4 +393,25 @@ impl Connection {
             _ => Err(err::KERR_SERVER_TERMINATED),
         }
     }
+
+    pub fn buffers(&self, target: Option<GlTarget<'_>>) -> Result<(), i32> {
+        match self {
+            Self::Online { engine, .. } => engine.buffers(target),
+            _ => Err(err::KERR_SERVER_TERMINATED),
+        }
+    }
+
+    pub fn session(&self) -> Option<Rc<Session>> {
+        match self {
+            Self::Online { engine, .. } => Some(engine.session()),
+            _ => None,
+        }
+    }
+}
+
+/// GL3: the newest page frame into NEOWEB's buffer `index` ([`func::FILL`]), in memory when this returns.
+pub fn fill(session: &Session, index: usize) -> Result<(), i32> {
+    let mut args = TIpcArgs::new();
+    args.int(0, index as i32);
+    session.send_receive(func::FILL, &args).map(|_| ())
 }

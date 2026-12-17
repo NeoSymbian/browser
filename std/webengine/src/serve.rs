@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,8 +28,8 @@ use e32::server::{Message, Server, Service};
 use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
-    Command, DialogKind, Event, FrameHeader, Load, MediaOp, NO_TAB, PageErrorKind, PressKind, Rect,
-    SURFACE_FRAME, SelectItem, SelectOp, TouchKind, func,
+    Command, DialogKind, Event, FrameHeader, GL_FRAME, Load, MediaOp, NO_TAB, PageErrorKind,
+    PressKind, Rect, SURFACE_FRAME, SelectItem, SelectOp, TouchKind, func,
 };
 use servo::{
     AllowOrDenyRequest, ClipboardDelegate, Code, ConsoleLogLevel, CookieSource,
@@ -78,7 +79,30 @@ struct Shared {
     /// A new client: it holds no buffer.
     reset: bool,
     quit: bool,
+    /// GL3: the GPU page path's calls, for the main thread (the GL context's), each answered when done
+    gl_ops: VecDeque<(Message, GlOp)>,
 }
+
+/// GL3: a GPU page path call (protocol 1.12).
+enum GlOp {
+    /// `func::BUFFERS`: NEOWEB's buffer `index` of `count`, a chunk this process holds
+    Import {
+        index: usize,
+        count: usize,
+        chunk: Chunk,
+        width: usize,
+        skip: usize,
+        top: usize,
+        rows: usize,
+    },
+    /// `func::BUFFERS` with count 0: the path ends
+    End,
+    /// `func::FILL`
+    Fill(usize),
+}
+
+// SAFETY: a chunk handle is the process's (EOwnerProcess), usable and closable from any of its threads
+unsafe impl Send for GlOp {}
 
 impl Shared {
     /// Deliver `e`, about `tab` (1.8), to the held NEXT_EVENT, or queue it; its later parts are queued.
@@ -108,8 +132,10 @@ struct Engine {
     page: PageRef,
     /// NEOWEB's surface chunk, open until the engine ends: SWGL may still point into it after the page path ends
     kept: Option<Chunk>,
-    /// WebRender composites with SwCompositor: the page path is possible
-    composites: bool,
+    /// WebRender composites with SwCompositor: the page path is possible (set once the context is made)
+    composites: Arc<AtomicBool>,
+    /// GL3: the context draws on the GPU: the GPU page path is possible (set once the context is made)
+    gpu: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -122,7 +148,7 @@ impl Engine {
             println!("neowebe: page surface off");
         }
         if turn < 0 && w > 0 && rows > 0 {
-            if !self.composites {
+            if !self.composites.load(Ordering::Relaxed) {
                 return KERR_NOT_SUPPORTED;
             }
             media_neo::surface::set(None);
@@ -230,6 +256,40 @@ impl Service for Engine {
                 let r = self.surface(&m);
                 m.complete(r);
             }
+            // GL3: done on the main thread, which completes them
+            func::BUFFERS | func::FILL if !self.gpu.load(Ordering::Relaxed) => {
+                m.complete(KERR_NOT_SUPPORTED)
+            }
+            func::BUFFERS => {
+                let (index, count, skip) = neoweb_proto::buffers_parts(m.int(1));
+                let op = if count == 0 {
+                    GlOp::End
+                } else {
+                    match m.open_chunk(0) {
+                        Ok(chunk) => GlOp::Import {
+                            index: index.into(),
+                            count: count.into(),
+                            chunk,
+                            width: m.int(2).max(0) as usize,
+                            skip: skip.into(),
+                            top: (m.int(3) & 0xffff) as usize,
+                            rows: (m.int(3) >> 16 & 0xffff) as usize,
+                        },
+                        Err(e) => return m.complete(e),
+                    }
+                };
+                self.shared.lock().unwrap().gl_ops.push_back((m, op));
+                self.waker.wake();
+            }
+            func::FILL => {
+                let i = m.int(0).max(0) as usize;
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .gl_ops
+                    .push_back((m, GlOp::Fill(i)));
+                self.waker.wake();
+            }
             func::CANCEL => {
                 if let Some(h) = self.shared.lock().unwrap().held.take() {
                     h.complete(KERR_CANCEL);
@@ -267,7 +327,7 @@ struct Delegate {
     tabs: RefCell<Tabs>,
     downloads: RefCell<crate::downloads::Downloads>,
     /// for a page's new windows
-    ctx: Rc<crate::swgl::SwglRenderingContext>,
+    ctx: Rc<dyn crate::swgl::PageContext>,
     dpr: std::cell::Cell<f32>,
     /// when each page's load started, for the debug log's `neowebe: load` line (WB8d)
     load_started: RefCell<std::collections::HashMap<servo::WebViewId, std::time::Instant>>,
@@ -981,11 +1041,16 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 
     let shared: SharedRef = Arc::default();
     let page: PageRef = Arc::default();
+    let (composites, gpu) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let waker = Waker::default();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     {
         let (shared, waker, chunk_handle, page) =
             (shared.clone(), waker.clone(), chunk.handle(), page.clone());
+        let (composites, gpu) = (composites.clone(), gpu.clone());
         std::thread::Builder::new()
             .name("neoweb-ipc".into())
             .stack_size(64 * 1024)
@@ -1005,7 +1070,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     chunk_handle,
                     page,
                     kept: None,
-                    composites: crate::swgl::sw_compositor(),
+                    composites,
+                    gpu,
                 };
                 let r = e32::rt::block_on(e32::server::serve(&server, &mut engine));
                 println!("neowebe: server ended: {r:?}");
@@ -1021,6 +1087,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 
     let mut size = PhysicalSize::new(MAX_W, 2037);
     let (servo, ctx) = crate::start_servo(size, &waker);
+    composites.store(ctx.composites(), Ordering::Relaxed);
+    #[cfg(gles)]
+    gpu.store(ctx.gpu().is_some(), Ordering::Relaxed);
+    // GL3: NEOWEB's buffers are in: page frames stay on the GPU until a FILL copies them
+    let mut gl_page = false;
     let delegate = Rc::new(Delegate {
         shared: shared.clone(),
         frame_ready: Default::default(),
@@ -1106,8 +1177,19 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 buffers.held = [None, None];
                 buffers.surface = None;
                 pending = true; // the new client sees the current page at once
+                #[cfg(gles)]
+                if let Some(g) = ctx.gpu() {
+                    g.end();
+                }
+                gl_page = false;
             }
-            s.cmds.drain(..).collect()
+            let ops: Vec<_> = s.gl_ops.drain(..).collect();
+            drop(s);
+            for (m, op) in ops {
+                let r = gl_op(&*ctx, op, &mut gl_page, &mut pending);
+                m.complete(r);
+            }
+            shared.lock().unwrap().cmds.drain(..).collect()
         };
         for cmd in cmds {
             let name = format!("{cmd:?}");
@@ -1372,6 +1454,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }));
         }
         let free = match into {
+            // GL3's frames are in the GPU buffer, paced like the surface's
+            _ if gl_page => buffers.surface.is_none().then_some(0),
             Some(_) => buffers.surface.is_none().then_some(0),
             None => buffers.free(),
         };
@@ -1385,9 +1469,38 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             let _ = ctx.dirty(); // only this paint's composite counts
             let t0 = std::time::Instant::now();
             webview.paint();
+            ctx.painted();
             media_neo::painted();
             let t1 = std::time::Instant::now();
             check(&"after paint");
+            // GL3: the frame is in the GPU buffer; NEOWEB fills its own from it
+            if gl_page && into.is_none() {
+                if let Some(d) = ctx.dirty() {
+                    stats.add(t1 - t0, Duration::ZERO, true);
+                    buffers.seq = buffers.seq.wrapping_add(1);
+                    buffers.surface = Some(buffers.seq);
+                    delegate.post(
+                        delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
+                        Event::Frame {
+                            seq: buffers.seq,
+                            buffer: GL_FRAME,
+                            width: d.width() as u32,
+                            height: d.height() as u32,
+                            dirty: Rect {
+                                x: 0,
+                                y: 0,
+                                w: d.width(),
+                                h: d.height(),
+                            },
+                        },
+                    );
+                }
+                drop(page_rows);
+                stats.report();
+                gl_report(&*ctx);
+                waker.wait(Duration::from_millis(20));
+                continue;
+            }
             // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
             let shown_rect = into.and_then(|p| {
                 let (w, h) = (
@@ -1469,11 +1582,13 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             pending = false;
             drained = std::time::Instant::now();
             webview.paint();
+            ctx.painted();
             media_neo::painted();
             let _ = ctx.dirty();
         }
         drop(page_rows);
         stats.report();
+        gl_report(&*ctx);
         waker.wait(Duration::from_millis(20));
     }
     println!("neowebe: last client gone, exiting");
@@ -1495,6 +1610,63 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         t0.elapsed().as_millis()
     );
     Ok(())
+}
+
+/// GL3: one GPU page path call on the main thread; its answer to NEOWEB.
+fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &mut bool) -> i32 {
+    #[cfg(gles)]
+    if let Some(g) = ctx.gpu() {
+        let r = match op {
+            GlOp::Import {
+                index,
+                count,
+                chunk,
+                width,
+                skip,
+                top,
+                rows,
+            } => {
+                let h = chunk.handle();
+                std::mem::forget(chunk); // neodrm takes the handle over
+                let r = g.import(index, count, h, width, (skip, top, rows));
+                if r.is_ok() && g.has_page() && !*on {
+                    println!("neowebe: gpu page path on: rows {top}+{rows}, {count} buffers");
+                    *on = true;
+                    *pending = true; // a frame for the buffers at once
+                }
+                r
+            }
+            GlOp::End => {
+                g.end();
+                if std::mem::take(on) {
+                    println!("neowebe: gpu page path off");
+                    *pending = true; // the page goes back to frames
+                }
+                Ok(())
+            }
+            GlOp::Fill(i) => g.fill(i),
+        };
+        return match r {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("neowebe: gpu page path: {e}");
+                *on = false;
+                g.end();
+                KERR_NOT_SUPPORTED
+            }
+        };
+    }
+    let _ = (ctx, op, on, pending);
+    KERR_NOT_SUPPORTED
+}
+
+/// GL3's timing line (paint GPU time, fills, reads), every 2 s.
+fn gl_report(ctx: &dyn crate::swgl::PageContext) {
+    #[cfg(gles)]
+    if let Some(g) = ctx.gpu() {
+        g.report();
+    }
+    let _ = ctx;
 }
 
 /// How often the main loop looks at the heap (WB10b), and how often it prints its line.
