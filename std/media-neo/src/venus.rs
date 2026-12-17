@@ -163,6 +163,7 @@ impl Venus {
     /// full-screen path's converter).
     fn next(&mut self, wait: bool, out: &mut Vec<Pic>) -> Result<bool, i32> {
         self.release_held();
+        // shortcut: full-screen video takes the copying PICTURE even on the GPU engine; import there too once planes show it
         if self.shared && gpu::imports() && !crate::surface::active() {
             self.shared_picture(wait, out)
         } else {

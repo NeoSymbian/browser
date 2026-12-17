@@ -986,6 +986,7 @@ fn inline(s: &Shared, p: Pic, force: bool) -> bool {
 }
 
 /// GL4: a frame that names its external image (the engine's texture of the player's newest picture).
+// shortcut: such a frame has no pixels, so a canvas drawImage of the video draws nothing; read the texture back if pages need it
 struct Named(u32);
 
 impl Buffer for Named {
