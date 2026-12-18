@@ -149,6 +149,9 @@ impl Engine {
         }
         if turn < 0 && w > 0 && rows > 0 {
             if !self.composites.load(Ordering::Relaxed) {
+                println!(
+                    "neowebe: page surface refused: the frames are on the GPU, read back until NEOWEB hands its buffers"
+                );
                 return KERR_NOT_SUPPORTED;
             }
             media_neo::surface::set(None);
@@ -886,6 +889,8 @@ struct Stats {
     frames: u32,
     /// of them composited into NEOWEB's surface (WB9b)
     direct: u32,
+    /// of them read back from the GPU into a frame buffer (GL8: no page path from NEOWEB)
+    read: u32,
     paint: Duration,
     copy: Duration,
     since: Option<std::time::Instant>,
@@ -898,6 +903,7 @@ impl Stats {
         self.since.get_or_insert_with(std::time::Instant::now);
         self.frames += 1;
         self.direct += u32::from(direct);
+        self.read += u32::from(!copy.is_zero());
         self.paint += paint;
         self.copy += copy;
     }
@@ -908,12 +914,20 @@ impl Stats {
         {
             let n = self.frames.max(1);
             println!(
-                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct",
+                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct{}",
                 self.frames,
                 t.elapsed().as_millis(),
                 self.paint.as_millis() / n as u128,
                 self.copy.as_millis() / n as u128,
-                self.direct
+                self.direct,
+                if self.read > 0 {
+                    format!(
+                        ", {} read back: NEOWEB gave no page path (its \"neoweb: gpu page path\" line says why)",
+                        self.read
+                    )
+                } else {
+                    String::new()
+                }
             );
             if let Some((d, sum)) = self.last {
                 println!(
