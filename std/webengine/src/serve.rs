@@ -383,6 +383,8 @@ impl Controls {
 }
 
 /// The start of the console line helper.js writes for a download link.
+/// GL6: a test's start page: the first page NEOWEB opens after the engine starts goes to the address in this file.
+const START_URL: &str = "C:/neowebe.url";
 const DOWNLOAD_MARK: &str = "neoweb:download ";
 /// helper.js's line for an editing host: ` 1` tapped (it wants the keyboard), ` 0` left (WB9c).
 const EDIT_MARK: &str = "neoweb:edit ";
@@ -1166,6 +1168,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             delegate.post(tab, e);
         }
     };
+    // a test's page without typing it (monitor taps mangle addresses): the first page opened goes there instead
+    let mut start = std::fs::read_to_string(START_URL)
+        .ok()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
     println!("neowebe: serving");
     loop {
         let cmds: Vec<Command> = {
@@ -1199,6 +1206,14 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 &name[..name.floor_char_boundary(80)]
             ));
             let shown = delegate.tabs.borrow().shown;
+            let cmd = match cmd {
+                Command::Open { tab, url } if start.is_some() => {
+                    let to = start.take().unwrap();
+                    println!("neowebe: {url} -> {to} ({START_URL})");
+                    Command::Open { tab, url: to }
+                }
+                c => c,
+            };
             match cmd {
                 // 1.1's single page: tab 0 (a 1.2 NEOWEB opens tabs)
                 Command::Load(u) | Command::Open { url: u, .. } if url::Url::parse(&u).is_err() => {

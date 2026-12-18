@@ -324,6 +324,9 @@ fn parse(args: &[String]) -> Result<Shot, String> {
 /// GL3: OpenGL ES on the GPU unless this file exists (or the GPU can't: QEMU `virt`); else SWGL.
 #[cfg(gles)]
 const SWGL_ONLY: &str = "C:/neowebe.swgl";
+/// GL6: Mesa's threaded context (Gallium's driver thread) as before, for an A/B, if this file exists.
+#[cfg(gles)]
+const GALLIUM_THREAD: &str = "C:/neowebe.tc";
 
 /// The rendering context: GL3's OpenGL ES one when Mesa is linked in and the GPU answers, else SWGL.
 /// shortcut: WebRender compiles its shaders as pages need them (first use stalls a frame; Mesa's cache on C: keeps
@@ -338,13 +341,28 @@ fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
             // SAFETY: the engine's start, before Servo's threads exist (the IPC thread reads no environment)
             unsafe { std::env::set_var("MESA_LOG", "syslog") };
         }
+        // GL6: no Gallium driver thread (unless this file exists): GL runs on this thread only and waits for each
+        // frame, so the threaded context bought no overlap, only two thread hand-offs per flush and fence wait, each
+        // up to a 20 ms timeslice behind Servo's busy threads (the probe's 10-128 ms while scrolling, 2 ms idle)
+        if std::env::var_os("GALLIUM_THREAD").is_none()
+            && !std::path::Path::new(GALLIUM_THREAD).exists()
+        {
+            // SAFETY: as above
+            unsafe { std::env::set_var("GALLIUM_THREAD", "false") };
+        }
         let t = std::time::Instant::now();
         match gles::GlesRenderingContext::new(size) {
             Ok(c) => {
                 println!(
-                    "neowebe: renderer gles ({}) in {} ms",
+                    "neowebe: renderer gles ({}) in {} ms, gallium thread {}, painter priority {}",
                     c.renderer(),
-                    t.elapsed().as_millis()
+                    t.elapsed().as_millis(),
+                    if std::env::var("GALLIUM_THREAD").as_deref() == Ok("false") {
+                        "off"
+                    } else {
+                        "on"
+                    },
+                    gles::raise_priority()
                 );
                 // GL4: inline video on the GPU, its frames through the painter's handler for media images
                 if let Some(why_not) = c.video() {

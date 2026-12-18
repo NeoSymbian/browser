@@ -72,6 +72,7 @@ impl Picture {
         planes: Planes,
         release: Box<dyn FnOnce() + Send + Sync>,
     ) -> Self {
+        HELD.fetch_add(1, Ordering::Relaxed);
         Picture {
             width,
             height,
@@ -100,6 +101,7 @@ impl Picture {
 impl Drop for Picture {
     fn drop(&mut self) {
         if let Some(r) = self.release.take() {
+            HELD.fetch_sub(1, Ordering::Relaxed);
             r();
         }
     }
@@ -122,6 +124,18 @@ impl Pic {
 
 /// The painter's external image ids (Servo's `embedder_media_id`), set when the engine runs on the GPU.
 static NEW_ID: OnceLock<fn() -> Option<u64>> = OnceLock::new();
+
+/// Venus pictures a client may hold at once (queued, newest, on screen): VENUSD gives Venus that many more than its
+/// minimum (neohw GL6). Holding more starves Venus, a DECODE then waits for ever, and with it the video thread, which
+/// gives pictures back: the player decodes ahead only below this.
+pub const HOLD: u32 = 4;
+/// Venus pictures alive (not given back yet).
+static HELD: AtomicU32 = AtomicU32::new(0);
+
+/// How many Venus pictures are alive.
+pub fn held() -> u32 {
+    HELD.load(Ordering::Relaxed)
+}
 
 /// Each player's newest picture and its number.
 type Newest = HashMap<u64, (u64, Arc<Picture>)>;
@@ -210,6 +224,7 @@ mod tests {
     fn a_replaced_picture_is_released_once_unused() {
         static GONE: AtomicBool = AtomicBool::new(false);
         let slot = Arc::new(Slot::new(0));
+        let base = held();
         let planes = || Planes::Nv12 {
             slot: slot.clone(),
             stride: 128,
@@ -232,8 +247,10 @@ mod tests {
         );
         // the engine still holds the first: not released yet
         assert!(!GONE.load(Ordering::Relaxed));
+        assert_eq!(super::held(), base + 2);
         drop(held);
         assert!(GONE.load(Ordering::Relaxed));
+        assert_eq!(super::held(), base + 1);
         assert_eq!(newest().iter().find(|(id, _, _)| *id == 7).unwrap().1, 2);
         forget(7);
         assert!(newest().iter().all(|(id, _, _)| *id != 7));

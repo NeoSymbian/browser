@@ -818,7 +818,11 @@ fn video_thread(s: Arc<Shared>) {
                 Verdict::Hold(us) => {
                     // decode ahead while a picture waits for its time: a hardware decoder (Venus, WB10h) gives a
                     // picture several packets after its own, and fed only when nothing waits it fell behind
-                    if !ended && frames.len() < LOOKAHEAD && feed_one!(Duration::ZERO) {
+                    if !ended
+                        && frames.len() < LOOKAHEAD
+                        && crate::gpu::held() < crate::gpu::HOLD
+                        && feed_one!(Duration::ZERO)
+                    {
                         continue;
                     }
                     s.wait(Duration::from_micros(us.clamp(1_000, 20_000) as u64));

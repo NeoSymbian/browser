@@ -173,6 +173,24 @@ void main() {}
 
 /// The process's open handles (`RThread::HandleCount`): a leak of kernel objects shows as a climb, and at
 /// `KObjectIxMaxHandles` (32768) every new mutex, semaphore or chunk fails.
+/// GL6: the painter's thread (this one) above Servo's (EPriorityMore): a fence or NEOWEB's FILL wakes it at once
+/// instead of behind a 20 ms timeslice of the layout and raster threads. Returns the priority it has now (10).
+pub(crate) fn raise_priority() -> i32 {
+    const EPRIORITY_MORE: u32 = 10;
+    let me = e32::sys::KCURRENT_THREAD_HANDLE as u32;
+    // SAFETY: Exec::ThreadSetPriority(thread handle, TThreadPriority) and Exec::ThreadPriority(thread handle) on the
+    // current thread; a relative priority needs no capability
+    unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_SET_PRIORITY }>(
+            me,
+            EPRIORITY_MORE,
+            0,
+            0,
+        );
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_PRIORITY }>(me, 0, 0, 0) as i32
+    }
+}
+
 pub(crate) fn handles() -> i32 {
     let (mut process, mut thread) = (0i32, 0i32);
     // SAFETY: Exec::HandleCount(thread handle, TInt& process count, TInt& thread count) writes the two counts
