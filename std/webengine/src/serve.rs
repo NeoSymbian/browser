@@ -1193,8 +1193,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             let ops: Vec<_> = s.gl_ops.drain(..).collect();
             drop(s);
             for (m, op) in ops {
-                let r = gl_op(&*ctx, op, &mut gl_page, &mut pending);
-                m.complete(r);
+                gl_op(&*ctx, m, op, &mut gl_page, &mut pending);
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
@@ -1628,10 +1627,17 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 }
 
 /// GL3: one GPU page path call on the main thread; its answer to NEOWEB.
-fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &mut bool) -> i32 {
+/// A GL3 op, its message completed (GL7: a FILL's once the copy is in memory, on the fill thread).
+fn gl_op(
+    ctx: &dyn crate::swgl::PageContext,
+    m: Message,
+    op: GlOp,
+    on: &mut bool,
+    pending: &mut bool,
+) {
     #[cfg(gles)]
     if let Some(g) = ctx.gpu() {
-        let r = match op {
+        let (r, m) = match op {
             GlOp::Import {
                 index,
                 count,
@@ -1649,7 +1655,7 @@ fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &
                     *on = true;
                     *pending = true; // a frame for the buffers at once
                 }
-                r
+                (r, m)
             }
             GlOp::End => {
                 g.end();
@@ -1657,22 +1663,26 @@ fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &
                     println!("neowebe: gpu page path off");
                     *pending = true; // the page goes back to frames
                 }
-                Ok(())
+                (Ok(()), m)
             }
-            GlOp::Fill(i) => g.fill(i),
+            GlOp::Fill(i) => match g.fill(i, m) {
+                Ok(()) => return,
+                Err((e, m)) => (Err(e), m),
+            },
         };
-        return match r {
-            Ok(()) => 0,
+        match r {
+            Ok(()) => m.complete(0),
             Err(e) => {
                 println!("neowebe: gpu page path: {e}");
                 *on = false;
                 g.end();
-                KERR_NOT_SUPPORTED
+                m.complete(KERR_NOT_SUPPORTED);
             }
-        };
+        }
+        return;
     }
     let _ = (ctx, op, on, pending);
-    KERR_NOT_SUPPORTED
+    m.complete(KERR_NOT_SUPPORTED)
 }
 
 /// GL3's timing line (paint GPU time, fills, reads), every 2 s.
