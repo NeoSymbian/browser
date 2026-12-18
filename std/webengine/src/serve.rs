@@ -893,12 +893,34 @@ struct Stats {
     read: u32,
     paint: Duration,
     copy: Duration,
+    /// GL9: the main thread's waits: for NEOWEB (a GPU page frame not filled yet), for Servo (no new frame), other
+    idle: [Duration; 3],
+    /// GL9: GPU page frames filled, and their time from posted to NEOWEB's FILL
+    filled: u32,
+    fill_after: Duration,
     since: Option<std::time::Instant>,
     /// the last direct frame: its dirty rectangle and a sample of the rows (NEOWEB logs the same sample of its own)
     last: Option<(Rect, u32)>,
 }
 
+/// GL9: what the main thread waited for ([`Stats::idle`]).
+#[derive(Clone, Copy)]
+enum Idle {
+    Neoweb,
+    Servo,
+    Other,
+}
+
+/// GL9: the longest a GPU page frame NEOWEB doesn't fill holds the next paint back.
+const GL_UNFILLED: Duration = Duration::from_millis(100);
+
 impl Stats {
+    fn idle(&mut self, d: Duration, why: Idle) {
+        if self.since.is_some() {
+            self.idle[why as usize] += d;
+        }
+    }
+
     fn add(&mut self, paint: Duration, copy: Duration, direct: bool) {
         self.since.get_or_insert_with(std::time::Instant::now);
         self.frames += 1;
@@ -928,6 +950,15 @@ impl Stats {
                 } else {
                     String::new()
                 }
+            );
+            let ms = |d: Duration| d.as_millis();
+            println!(
+                "neowebe: main thread idle {} ms for NEOWEB, {} ms for Servo, {} ms other; {} filled, posted to FILL avg {:.1} ms",
+                ms(self.idle[Idle::Neoweb as usize]),
+                ms(self.idle[Idle::Servo as usize]),
+                ms(self.idle[Idle::Other as usize]),
+                self.filled,
+                self.fill_after.as_secs_f64() * 1000.0 / self.filled.max(1) as f64
             );
             if let Some((d, sum)) = self.last {
                 println!(
@@ -1135,6 +1166,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     // WB9b: the surface rows the last frame went into (a change paints a whole frame there)
     let mut last_page: Option<PageSurface> = None;
     let mut stats = Stats::default();
+    // GL9: the GPU page frame posted and not yet filled by NEOWEB, and when it was posted
+    let mut gl_posted: Option<std::time::Instant> = None;
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
     let check_heap = std::path::Path::new("C:/neowebe.check").exists();
@@ -1207,7 +1240,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             let ops: Vec<_> = s.gl_ops.drain(..).collect();
             drop(s);
             for (m, op) in ops {
-                gl_op(&*ctx, m, op, &mut gl_page, &mut pending);
+                if gl_op(&*ctx, m, op, &mut gl_page, &mut pending)
+                    && let Some(at) = gl_posted.take()
+                {
+                    stats.fill_after += at.elapsed();
+                    stats.filled += 1;
+                }
+            }
+            if !gl_page {
+                gl_posted = None;
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
@@ -1482,8 +1523,12 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }));
         }
         let free = match into {
-            // GL3's frames are in the GPU buffer, paced like the surface's
-            _ if gl_page => buffers.surface.is_none().then_some(0),
+            // GL3's frames are in the GPU buffer. GL9: paced by NEOWEB's FILL, not its FrameShown: that comes before
+            // its FILL, which then waited behind the next paint while NEOWEB, blocked in it, took no frame (16 fps);
+            // a frame NEOWEB doesn't fill (the rows covered) holds the next one back GL_UNFILLED at most
+            _ if gl_page => gl_posted
+                .is_none_or(|at| at.elapsed() >= GL_UNFILLED)
+                .then_some(0),
             Some(_) => buffers.surface.is_none().then_some(0),
             None => buffers.free(),
         };
@@ -1507,6 +1552,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     stats.add(t1 - t0, Duration::ZERO, true);
                     buffers.seq = buffers.seq.wrapping_add(1);
                     buffers.surface = Some(buffers.seq);
+                    gl_posted = Some(std::time::Instant::now());
                     delegate.post(
                         delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
                         Event::Frame {
@@ -1526,7 +1572,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 drop(page_rows);
                 stats.report();
                 gl_report(&*ctx);
+                let t = std::time::Instant::now();
                 waker.wait(Duration::from_millis(20));
+                stats.idle(t.elapsed(), Idle::Neoweb);
                 continue;
             }
             // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
@@ -1617,7 +1665,17 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         drop(page_rows);
         stats.report();
         gl_report(&*ctx);
+        // GL9: what the main thread waits for when it doesn't paint
+        let why = if gl_page && gl_posted.is_some() {
+            Idle::Neoweb
+        } else if !pending {
+            Idle::Servo
+        } else {
+            Idle::Other
+        };
+        let t = std::time::Instant::now();
         waker.wait(Duration::from_millis(20));
+        stats.idle(t.elapsed(), why);
     }
     println!("neowebe: last client gone, exiting");
     // Shut Servo down before the process ends, so its storage threads close the SQLite files. The WebViews hold Servo
@@ -1641,14 +1699,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 }
 
 /// GL3: one GPU page path call on the main thread; its answer to NEOWEB.
-/// A GL3 op, its message completed (GL7: a FILL's once the copy is in memory, on the fill thread).
+/// A GL3 op, its message completed (GL7: a FILL's once the copy is in memory, on the fill thread). GL9: true for a
+/// FILL whose copy is on its way.
 fn gl_op(
     ctx: &dyn crate::swgl::PageContext,
     m: Message,
     op: GlOp,
     on: &mut bool,
     pending: &mut bool,
-) {
+) -> bool {
     #[cfg(gles)]
     if let Some(g) = ctx.gpu() {
         let (r, m) = match op {
@@ -1680,7 +1739,7 @@ fn gl_op(
                 (Ok(()), m)
             }
             GlOp::Fill(i) => match g.fill(i, m) {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err((e, m)) => (Err(e), m),
             },
         };
@@ -1693,10 +1752,11 @@ fn gl_op(
                 m.complete(KERR_NOT_SUPPORTED);
             }
         }
-        return;
+        return false;
     }
     let _ = (ctx, op, on, pending);
-    m.complete(KERR_NOT_SUPPORTED)
+    m.complete(KERR_NOT_SUPPORTED);
+    false
 }
 
 /// GL3's timing line (paint GPU time, fills, reads), every 2 s.
