@@ -239,12 +239,7 @@ impl Video {
         })
     }
 
-    /// Whether Venus's buffers can be imported.
-    pub fn imports(&self) -> bool {
-        self.egl.is_some()
-    }
-
-    /// Why they can't (empty when they can).
+    /// Why Venus's buffers can't be imported (empty when they can).
     pub fn why_not(&self) -> &'static str {
         self.why
     }
