@@ -2114,11 +2114,20 @@ fn run() -> Result<(), i32> {
                 m.page_gl = false;
             }
             if m.page_gl && m.page_rows != want {
-                // shortcut: the engine's last frame stays Slint's picture until its next one comes through FRAMES (it
-                // sends one at once), a stale page for a frame or two; keep the foreign rows until that frame if it shows
-                app.set_foreign(None);
-                let _ = connection.buffers(None);
-                (m.page_rows, m.page_gl) = (None, false);
+                app.set_foreign(None); // the rows that become Slint's are drawn whole again
+                // GL15: the new rows (the toolbar came or went, in one step) straight into the engine's GPU buffers
+                // (BUFFERS from index 0 imports them again): no Buffers off, so no read-back frame (glReadPixels out
+                // of a write-combined buffer, ~400 ms on the Pixel). Anything else goes the old way.
+                let now_rows = want
+                    .zip(app.buffer_handles())
+                    .zip(connection.session())
+                    .filter(|((r, h), s)| gl_page(&app, &connection, h, s.clone(), *r).is_ok());
+                if let Some(((r, _), _)) = now_rows {
+                    m.page_rows = Some(r);
+                } else {
+                    let _ = connection.buffers(None);
+                    (m.page_rows, m.page_gl) = (None, false);
+                }
             }
             if m.page_rows.is_some() && m.page_rows != want {
                 let _ = connection.surface(None);
