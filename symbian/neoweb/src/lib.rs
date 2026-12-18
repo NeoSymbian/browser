@@ -8,6 +8,7 @@ mod engine;
 mod library;
 mod owner;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -20,7 +21,7 @@ use e32::ipc::TIpcArgs;
 use e32::rt::{self, Either};
 use e32::sys::TPtr8;
 use engine::{Connection, Update};
-use neoapp::{App, AppEvent, Page, Query};
+use neoapp::{App, AppEvent, Foreign, Page, Query};
 use neoui_proto::{Fingers, InputEvent, TouchPhase, ipc};
 use neoweb_core::chrome::ChromeScroll;
 use neoweb_core::controls::{self, BackStep};
@@ -30,8 +31,8 @@ use neoweb_core::{
     Header, LiveTab, START, Security, count_label, media, safety, site, site_letter, start,
 };
 use neoweb_proto::{
-    Command, DialogKind, Event, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME, SelectItem,
-    SelectOp, TouchKind,
+    Command, DialogKind, Event, GL_FRAME, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME,
+    SelectItem, SelectOp, TouchKind,
 };
 use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
@@ -133,6 +134,12 @@ struct Model {
     page_rows: Option<(i32, i32)>,
     page_want: Option<((i32, i32), u64)>,
     page_refused: bool,
+    /// GL3: `page_rows` are the engine's GPU page path (its frames copied on the GPU into neoapp's 1.26 buffers, which
+    /// the display scans out), not the surface's; the engine has no such path (it draws with SWGL)
+    page_gl: bool,
+    gl_refused: bool,
+    /// GL8: the last logged reason the GPU page path isn't wanted (`None`: wanted)
+    page_why: Option<&'static str>,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -1309,22 +1316,27 @@ impl Model {
         }
     }
 
-    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it.
-    fn page_direct(&self, ui: &BrowserApp) -> bool {
+    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it (`None`), or
+    /// why not. GL3: `gl`, the GPU page path may still come: it needs no first frame (the engine paints that into the
+    /// buffers).
+    fn page_block(&self, ui: &BrowserApp, gl: bool) -> Option<&'static str> {
         let st = ui.global::<BrowserState>();
-        !self.page_refused
-            && self.showing_web
-            && st.get_page() == 4
-            && self.frame.is_some()
-            && !self.live.fullscreen
-            && !self.surface
-            && !self.editing
-            && !self.finding
-            && self.selection.is_empty()
-            && !ui.get_sheet_open()
-            && !st.get_tabs_open()
-            && st.get_library() == 0
-            && ui.global::<Kit>().get_layers() == 0
+        let blocks = [
+            (self.page_refused, "the engine refused the surface rows"),
+            (!self.showing_web, "no web page shown"),
+            (st.get_page() != 4, "another screen"),
+            (self.frame.is_none() && !gl, "no first frame yet"),
+            (self.live.fullscreen, "full-screen video"),
+            (self.surface, "the video path has the surface"),
+            (self.editing, "editing"),
+            (self.finding, "find in page"),
+            (!self.selection.is_empty(), "a selection"),
+            (ui.get_sheet_open(), "a sheet"),
+            (st.get_tabs_open(), "open tabs"),
+            (st.get_library() != 0, "the library"),
+            (ui.global::<Kit>().get_layers() != 0, "a layer"),
+        ];
+        blocks.into_iter().find(|b| b.0).map(|b| b.1)
     }
 
     /// Put the model into the UI.
@@ -1820,11 +1832,18 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         // ui.md: a hidden page pauses its media
-                        AppEvent::Visible(false) if m.playing() => m.out.push(Command::MediaOp {
-                            op: MediaOp::Pause,
-                            value: 0,
-                        }),
+                        AppEvent::Visible(false) => {
+                            if m.playing() {
+                                m.out.push(Command::MediaOp {
+                                    op: MediaOp::Pause,
+                                    value: 0,
+                                });
+                            }
+                            // GL13: hidden, the engine stops painting (an engine before 1.13 refuses: no matter)
+                            let _ = connection.send(Command::Visible(false));
+                        }
                         AppEvent::Visible(true) => {
+                            let _ = connection.send(Command::Visible(true));
                             if !core::mem::replace(&mut m.owner.jobs.shown, true)
                                 && matches!(connection, Connection::Offline)
                             {
@@ -1840,7 +1859,7 @@ fn run() -> Result<(), i32> {
                 Either::Right(Either::Left(update)) => {
                     result = update.and_then(|update| match update {
                         Update::Connected => {
-                            (m.page_rows, m.page_refused) = (None, false);
+                            (m.page_rows, m.page_refused, m.gl_refused) = (None, false, false);
                             let size = resize(&app, &ui);
                             connection.send(size.clone())?;
                             m.sent = Some(size);
@@ -1893,6 +1912,18 @@ fn run() -> Result<(), i32> {
                                         rows_sample(t.pixels(), stride, w, h)
                                     );
                                 }
+                            }
+                            connection.send(Command::FrameShown { seq })
+                        }
+                        // GL3: a new page frame in the engine's GPU buffer: neoapp fills a buffer with it and presents
+                        // it at the next draw
+                        Update::Event(Event::Frame {
+                            seq,
+                            buffer: GL_FRAME,
+                            ..
+                        }) => {
+                            if m.page_gl {
+                                app.foreign_changed();
                             }
                             connection.send(Command::FrameShown { seq })
                         }
@@ -2058,7 +2089,46 @@ fn run() -> Result<(), i32> {
                 ui.get_page_top_px(),
                 ui.get_page_height_px().min(ui.get_page_layout_px()),
             );
-            let want = (online && m.page_direct(&ui)).then_some(rows);
+            // GL3: an engine on the GPU gets the rows before its first frame, which otherwise comes through a read-back
+            // (300 ms a frame on the Pixel); an engine on SWGL refuses them and the surface path waits for a frame
+            let gl = !m.gl_refused && app.buffer_handles().is_some();
+            let block = if online {
+                m.page_block(&ui, gl)
+            } else {
+                Some("no engine")
+            };
+            let want = block.is_none().then_some(rows);
+            // GL8: why the engine's frames come by read-back (its "0 direct"), on the debug log at each change
+            let why = block.or(match (gl, m.gl_refused) {
+                (true, _) => None,
+                (false, true) => Some("the engine refused the GPU buffers"),
+                (false, false) => Some("the shell gives one surface, not 1.26 buffers"),
+            });
+            if why != m.page_why {
+                m.page_why = why;
+                dprintln!("neoweb: gpu page path: {}", why.unwrap_or("wanted"));
+            }
+            // GL3: the rows went with the engine (crash, restart): the buffers' rows are neoapp's again
+            if m.page_gl && m.page_rows.is_none() {
+                app.set_foreign(None);
+                m.page_gl = false;
+            }
+            if m.page_gl && m.page_rows != want {
+                app.set_foreign(None); // the rows that become Slint's are drawn whole again
+                // GL15: the new rows (the toolbar came or went, in one step) straight into the engine's GPU buffers
+                // (BUFFERS from index 0 imports them again): no Buffers off, so no read-back frame (glReadPixels out
+                // of a write-combined buffer, ~400 ms on the Pixel). Anything else goes the old way.
+                let now_rows = want
+                    .zip(app.buffer_handles())
+                    .zip(connection.session())
+                    .filter(|((r, h), s)| gl_page(&app, &connection, h, s.clone(), *r).is_ok());
+                if let Some(((r, _), _)) = now_rows {
+                    m.page_rows = Some(r);
+                } else {
+                    let _ = connection.buffers(None);
+                    (m.page_rows, m.page_gl) = (None, false);
+                }
+            }
             if m.page_rows.is_some() && m.page_rows != want {
                 let _ = connection.surface(None);
                 if let Some((top, n)) = m.page_rows.take()
@@ -2105,6 +2175,24 @@ fn run() -> Result<(), i32> {
                 stats.add(copy, us_since(t));
             }
             // the rows go to the engine after Slint's last drawing there, once they held still (a whole frame comes)
+            // GL3: on a 1.26 shell with an engine on the GPU, the rows are the engine's in every buffer (no copy at all)
+            if m.page_rows.is_none()
+                && !m.gl_refused
+                && let Some((r, since)) = m.page_want
+                && now - since >= SETTLE_MS
+                && let Some(handles) = app.buffer_handles()
+                && let Some(session) = connection.session()
+            {
+                match gl_page(&app, &connection, &handles, session, r) {
+                    Ok(()) => (m.page_rows, m.page_gl) = (Some(r), true),
+                    Err(e) => {
+                        dprintln!("neoweb: gpu page path {}", e);
+                        let _ = connection.buffers(None);
+                        m.gl_refused = e == e32::sys::err::KERR_NOT_SUPPORTED;
+                        m.page_want = None;
+                    }
+                }
+            }
             if m.page_rows.is_none()
                 && let Some((r @ (top, n), since)) = m.page_want
                 && now - since >= SETTLE_MS
@@ -2121,6 +2209,40 @@ fn run() -> Result<(), i32> {
             }
         }
     })
+}
+
+/// GL3: hand the engine neoapp's buffers for the page rows `(top, rows)` and make those rows the engine's in neoapp.
+/// The rows written start and end on even buffer rows (two 4320-byte rows are whole 64-byte cache lines, so Slint's
+/// lines and the GPU's never share one); an odd top row stays Slint's (shortcut: a 1-pixel seam above the page until
+/// the chrome's height is even).
+fn gl_page(
+    app: &App,
+    connection: &Connection,
+    handles: &[i32],
+    session: Rc<e32::ipc::Session>,
+    (top, rows): (i32, i32),
+) -> Result<(), i32> {
+    let first = (top + 1) & !1;
+    let end = (top + rows.max(0)) & !1;
+    let (skip, n) = (first - top, (end - first).max(0));
+    connection.buffers(Some((handles, app.width as i32, (skip, first, n))))?;
+    // shortcut: FILL is a synchronous IPC from this UI thread (the engine's main loop runs the GPU copy and waits on
+    // its fence); a fence fd handed to the shell instead if it costs frames
+    let fill = move |i: usize| {
+        // the engine gone: the rows stay as they were (the restart takes them back)
+        if let Err(e) = engine::fill(&session, i) {
+            dprintln!("neoweb: fill {} {}", i, e);
+        }
+        Ok(())
+    };
+    let foreign = Foreign {
+        rows: (first as usize, n as usize),
+        fill: Box::new(fill),
+    };
+    if !app.set_foreign(Some(foreign)) {
+        return Err(e32::sys::err::KERR_NOT_SUPPORTED);
+    }
+    Ok(())
 }
 
 /// WB9b's check that the engine's frames are in the rows: every 61st pixel of `h` rows `w` wide (`stride` apart),

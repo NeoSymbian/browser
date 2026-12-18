@@ -39,6 +39,36 @@ pub struct Target {
     pub rows: u32,
 }
 
+/// What the engine asks of its rendering context besides Servo's calls: SWGL's, or GL3's OpenGL ES one
+/// (`crate::gles`).
+pub trait PageContext: RenderingContext {
+    /// Composite the next frames into `target` (`None`: the context's own buffer, for [`Self::copy_frame`]). A new
+    /// target gets a whole frame. Call before painting; the target's memory must stay mapped while it is set.
+    fn set_target(&self, target: Option<Target>);
+    /// The rectangle the last frame composited (page px; empty: nothing changed), if one was composited.
+    fn dirty(&self) -> Option<DeviceIntRect>;
+    /// The painted frame into `dst` as RGBA8 rows top-down, `dst_stride` bytes apart, at most `max_w` × `max_h`.
+    /// Returns the size written.
+    fn copy_frame(
+        &self,
+        dst: *mut u8,
+        dst_stride: usize,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(u32, u32)>;
+    /// A paint (`WebView::paint`) returned.
+    fn painted(&self) {}
+    /// WebRender composites with SwCompositor, so `set_target`'s rows work (WB9b's page path).
+    fn composites(&self) -> bool {
+        false
+    }
+    /// GL3: the context drawing on the GPU, for the GPU page path.
+    #[cfg(gles)]
+    fn gpu(&self) -> Option<&crate::gles::GlesRenderingContext> {
+        None
+    }
+}
+
 /// What the rendering context and its compositor share; both live on Servo's main thread.
 struct Shared {
     context: swgl::Context,
@@ -109,27 +139,28 @@ impl SwglRenderingContext {
         this.resize(size);
         this
     }
+}
 
-    /// Composite the next frames into `target` (`None`: SWGL's own buffer, for [`Self::copy_frame`]). A new target
-    /// gets a whole frame. Call before painting; the target's memory must stay mapped while it is set.
-    pub fn set_target(&self, target: Option<Target>) {
+impl PageContext for SwglRenderingContext {
+    fn set_target(&self, target: Option<Target>) {
         if self.shared.target.replace(target) != target {
             self.shared.full.set(true);
             self.shared.bind();
         }
     }
 
-    /// The rectangle the last frame composited (page px; empty: nothing changed), if SwCompositor composited one.
-    pub fn dirty(&self) -> Option<DeviceIntRect> {
+    fn composites(&self) -> bool {
+        self.composites
+    }
+
+    /// SwCompositor's composited rectangle (none when WebRender drew with GL).
+    fn dirty(&self) -> Option<DeviceIntRect> {
         self.shared.dirty.take()
     }
-}
 
-impl SwglRenderingContext {
-    /// The painted frame into `dst` as RGBA8 rows top-down, `dst_stride` bytes apart, at most `max_w` × `max_h`:
-    /// one pass from SWGL's colour buffer (BGRA; rows bottom-up when WebRender draws, top-down when SwCompositor
-    /// composites), instead of read_to_image's read, flip and copy. Returns the size written.
-    pub fn copy_frame(
+    /// One pass from SWGL's colour buffer (BGRA; rows bottom-up when WebRender draws, top-down when SwCompositor
+    /// composites), instead of read_to_image's read, flip and copy.
+    fn copy_frame(
         &self,
         dst: *mut u8,
         dst_stride: usize,

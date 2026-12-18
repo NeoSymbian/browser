@@ -12,4 +12,4 @@ STOREGET.EXE   0xE0009004  libstoreget.a      stack=0x100000 heap=0x1000000 libs
 # (NetworkServices) and the media boost, HAL ENeoHalCpuBoost 0x4e29 (PowerMgmt, WB7). Its private folder, C:/Data,
 # the CPU pinning (kernel HAL 19) and its own thread flags need none. A 1 GB heap needs kernel wb10b's euser (the
 # hybrid heap's paged zone capped at 128 MB: 1152 MB of address space, not 2 GB).
-NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x40000000 libs=libc,libpthread,libm caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt
+NEOWEBE.EXE    0xE0007008  libwebengine.a     drive=c stack=0x800000 heap=0x40000000 libs=libc,libpthread,libm,libzcore caps=NetworkServices,LocalServices,ReadUserData,WriteUserData,ReadDeviceData,PowerMgmt

@@ -10,6 +10,8 @@ use neo_format_media::av::{Codec, Packet, Track};
 use rust_h264::decoder::{ChromaFormat, Frame as H264Frame};
 use rust_h264::threading::ThreadedDecoder;
 
+use crate::gpu::Pic;
+
 /// The pictures decoding at once.
 const THREADS: usize = 2;
 
@@ -24,18 +26,52 @@ fn threaded() -> bool {
     })
 }
 
+/// A track's decoder as the video thread drives it: pictures in memory, or (GL4) Venus's own for the GPU.
+pub trait Decode {
+    fn decode(&mut self, p: &Packet, out: &mut Vec<Pic>);
+    /// The end of the stream: the pictures still held.
+    fn flush(&mut self, out: &mut Vec<Pic>);
+    /// A seek: everything queued is dropped.
+    fn reset(&mut self);
+}
+
+/// A decoder of pictures in memory.
+pub(crate) struct Soft(pub Box<dyn VideoDecode>, Vec<Frame>);
+
+impl Soft {
+    pub(crate) fn new(d: Box<dyn VideoDecode>) -> Self {
+        Soft(d, Vec::new())
+    }
+}
+
+impl Decode for Soft {
+    fn decode(&mut self, p: &Packet, out: &mut Vec<Pic>) {
+        let _ = self.0.decode(p, &mut self.1);
+        out.extend(self.1.drain(..).map(Pic::Cpu));
+    }
+
+    fn flush(&mut self, out: &mut Vec<Pic>) {
+        self.0.flush(&mut self.1);
+        out.extend(self.1.drain(..).map(Pic::Cpu));
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
 /// The track's decoder: Venus (hardware) if VENUSD takes it, threaded H.264 when switched on, else
 /// `neo-format-media`'s.
-pub fn decoder(t: &Track) -> neo_format_media::Result<Box<dyn VideoDecode>> {
+pub fn decoder(t: &Track) -> neo_format_media::Result<Box<dyn Decode>> {
     // WB10h: Venus first when VENUSD serves NeoVideo
     #[cfg(target_os = "symbian")]
     if let Some(d) = crate::venus::open(t) {
         return Ok(d);
     }
     if t.codec == Codec::H264 && threaded() {
-        return Ok(Box::new(H264Mt::new(&t.config)?));
+        return Ok(Box::new(Soft::new(Box::new(H264Mt::new(&t.config)?))));
     }
-    video::decoder(t)
+    Ok(Box::new(Soft::new(video::decoder(t)?)))
 }
 
 /// `neo-format-media`'s `H264` (avcC: length-prefixed NAL units, parameter sets in the config) on `ThreadedDecoder`.

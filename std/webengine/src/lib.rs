@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NEOWEBE.EXE (docs browser/wb4-servo.md): Servo on NeoSymbian, rendered with SWGL.
+//! NEOWEBE.EXE (docs browser/wb4-servo.md): Servo on NeoSymbian, rendered with SWGL, or with OpenGL ES on the GPU when
+//! built with Mesa (GL3, `gles.rs`).
 //!
 //! `neowebe --shot URL OUT.png [--size WxH] [--dpr D] [--timeout SECS]` loads one page headless, waits until it is
 //! loaded and painted, writes the frame as a PNG and prints the time, frames and memory (WB4b).
@@ -15,6 +16,8 @@ unsafe extern "C" {
 }
 
 mod downloads;
+#[cfg(gles)]
+mod gles;
 mod logins;
 mod random;
 mod resources;
@@ -22,6 +25,8 @@ mod serve;
 mod siteinfo;
 mod swgl;
 mod tabs;
+#[cfg(gles)]
+mod video;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,11 +37,35 @@ use cxxrt as _;
 use dpi::PhysicalSize;
 use euclid::Scale;
 use servo::{
-    ConsoleLogLevel, EventLoopWaker, LoadStatus, PrefValue, Preferences, RenderingContext,
-    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate,
+    ConsoleLogLevel, EventLoopWaker, LoadStatus, PrefValue, Preferences, ServoBuilder, WebView,
+    WebViewBuilder, WebViewDelegate,
 };
 
+#[cfg(not(gles))]
 e32::main!(main);
+// GL3: with Mesa, the engine runs under a TRAP (src/trap.cpp): Mesa's P.I.P.S. calls push onto the cleanup stack
+#[cfg(gles)]
+e32::main!(trapped_main);
+
+#[cfg(gles)]
+unsafe extern "C" {
+    fn neowebe_trapped(main: extern "C" fn() -> i32, leave: *mut i32) -> i32;
+}
+
+#[cfg(gles)]
+fn trapped_main() -> i32 {
+    extern "C" fn run() -> i32 {
+        main()
+    }
+    let mut leave = 0;
+    // SAFETY: the shim calls `run` once, on this thread, and writes `leave`
+    let r = unsafe { neowebe_trapped(run, &mut leave) };
+    if leave != 0 {
+        println!("neowebe: left with {leave}");
+        return leave;
+    }
+    r
+}
 
 /// Interpreter-only JavaScript (WB3); a `jit` build turns the Baseline tiers on unless JIT_OFF is there (WB9b).
 const INTERPRETER_PREFS: &[(&str, bool)] = &[
@@ -292,11 +321,73 @@ fn parse(args: &[String]) -> Result<Shot, String> {
     Ok(shot)
 }
 
-/// Servo with our prefs, profile folder and a SWGL context of `size`, woken through `waker`.
+/// GL3: OpenGL ES on the GPU unless this file exists (or the GPU can't: QEMU `virt`); else SWGL.
+#[cfg(gles)]
+const SWGL_ONLY: &str = "C:/neowebe.swgl";
+/// GL6: Mesa's threaded context (Gallium's driver thread) as before, for an A/B, if this file exists.
+#[cfg(gles)]
+const GALLIUM_THREAD: &str = "C:/neowebe.tc";
+
+/// The rendering context: GL3's OpenGL ES one when Mesa is linked in and the GPU answers, else SWGL.
+/// shortcut: WebRender compiles its shaders as pages need them (first use stalls a frame; Mesa's cache on C: keeps
+/// them after); precache at start (`ShaderPrecacheFlags`) if the first pages stutter.
+fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
+    #[cfg(gles)]
+    if std::path::Path::new(SWGL_ONLY).exists() {
+        println!("neowebe: renderer swgl (setting)");
+    } else {
+        // Mesa's messages on the debug log (neodrm's syslog), unless asked otherwise
+        if std::env::var_os("MESA_LOG").is_none() {
+            // SAFETY: the engine's start, before Servo's threads exist (the IPC thread reads no environment)
+            unsafe { std::env::set_var("MESA_LOG", "syslog") };
+        }
+        // GL6: no Gallium driver thread (unless this file exists): GL runs on this thread only and waits for each
+        // frame, so the threaded context bought no overlap, only two thread hand-offs per flush and fence wait, each
+        // up to a 20 ms timeslice behind Servo's busy threads (the probe's 10-128 ms while scrolling, 2 ms idle)
+        if std::env::var_os("GALLIUM_THREAD").is_none()
+            && !std::path::Path::new(GALLIUM_THREAD).exists()
+        {
+            // SAFETY: as above
+            unsafe { std::env::set_var("GALLIUM_THREAD", "false") };
+        }
+        let t = std::time::Instant::now();
+        match gles::GlesRenderingContext::new(size) {
+            Ok(c) => {
+                println!(
+                    "neowebe: renderer gles ({}) in {} ms, gallium thread {}, painter priority {}",
+                    c.renderer(),
+                    t.elapsed().as_millis(),
+                    if std::env::var("GALLIUM_THREAD").as_deref() == Ok("false") {
+                        "off"
+                    } else {
+                        "on"
+                    },
+                    gles::raise_priority()
+                );
+                // GL4: inline video on the GPU, its frames through the painter's handler for media images
+                if let Some(why_not) = c.video() {
+                    media_thread::set_embedder_media_handler(video::images);
+                    media_neo::gpu::install(media_thread::embedder_media_id, why_not.is_empty());
+                    if why_not.is_empty() {
+                        println!("neowebe: video on the GPU (Venus's buffers imported)");
+                    } else {
+                        println!("neowebe: video on the GPU (pictures uploaded: {why_not})");
+                    }
+                }
+                return Rc::new(c);
+            }
+            Err(e) => println!("neowebe: renderer gles failed: {e}; swgl"),
+        }
+    }
+    println!("neowebe: renderer swgl");
+    Rc::new(swgl::SwglRenderingContext::new(size))
+}
+
+/// Servo with our prefs, profile folder and a rendering context of `size`, woken through `waker`.
 pub(crate) fn start_servo(
     size: PhysicalSize<u32>,
     waker: &Waker,
-) -> (servo::Servo, Rc<swgl::SwglRenderingContext>) {
+) -> (servo::Servo, Rc<dyn swgl::PageContext>) {
     // the TLS provider: only the first call installs it
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut prefs = Preferences::default();
@@ -326,7 +417,7 @@ pub(crate) fn start_servo(
     file_prefs(&mut prefs);
     prefs.user_agent = MOBILE_AGENT.into();
     prefs.user_agent_overrides = AGENT_OVERRIDES.into();
-    let ctx = Rc::new(swgl::SwglRenderingContext::new(size));
+    let ctx = rendering_context(size);
     let _ = ctx.make_current();
     // Servo's storage (and its caches) in the engine's private folder on C:, never a temporary folder
     let config_dir = std::path::PathBuf::from(CONFIG_DIR);
@@ -392,10 +483,13 @@ fn shot(s: Shot) -> Result<String, String> {
     // after the load completes, keep painting until no new frame came for a while: images, fonts and script
     // changes arrive in later frames (slowly, in an emulator)
     let mut last_frame = Instant::now();
-    loop {
+    let mut complete_at = None;
+    let mut repaints = 0;
+    let image = loop {
         servo.spin_event_loop();
         if state.frame_ready.replace(false) {
             webview.paint();
+            ctx.painted();
             ctx.present();
             frames += 1;
             last_frame = Instant::now();
@@ -403,18 +497,39 @@ fn shot(s: Shot) -> Result<String, String> {
         if state.crashed.get() {
             return Err("Servo crashed".into());
         }
-        if state.complete.get() && frames > 0 && last_frame.elapsed() > s.settle {
-            break;
+        if state.complete.get() && complete_at.is_none() {
+            complete_at = Some(Instant::now());
+        }
+        // a page that never stops changing (an animation: Wikipedia's ran at 37 fps for 2 minutes) is taken a
+        // while after its load
+        let busy = complete_at.is_some_and(|t| t.elapsed() > s.settle * 4);
+        if complete_at.is_some() && frames > 0 && (last_frame.elapsed() > s.settle || busy) {
+            let image = ctx
+                .read_to_image(servo::DeviceIntRect::from_size(ctx.size2d().to_i32()))
+                .ok_or("no pixels")?;
+            // one colour all over: the frame painted had no content yet (seen on the GPU, Wikipedia after 1 frame);
+            // paint the newest display list again a few times before taking a blank page as it is
+            let blank = image.pixels().all(|p| p == image.get_pixel(0, 0));
+            if !blank || repaints == 3 {
+                if blank {
+                    println!("neowebe: shot still blank after {repaints} repaints");
+                }
+                break image;
+            }
+            repaints += 1;
+            webview.paint();
+            ctx.painted();
+            ctx.present();
+            frames += 1;
+            last_frame = Instant::now();
+            complete_at = Some(Instant::now());
         }
         if started.elapsed() > s.timeout {
             return Err(format!("timeout after {:?}, {frames} frames", s.timeout));
         }
         waker.wait(Duration::from_millis(20));
-    }
+    };
     let ms = started.elapsed().as_millis();
-    let image = ctx
-        .read_to_image(servo::DeviceIntRect::from_size(ctx.size2d().to_i32()))
-        .ok_or("no pixels")?;
     image.save(&s.out).map_err(|e| format!("{}: {e}", s.out))?;
     if s.dump {
         let png = std::fs::read(&s.out).map_err(|e| format!("{}: {e}", s.out))?;

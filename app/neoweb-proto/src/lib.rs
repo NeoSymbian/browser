@@ -64,6 +64,16 @@
 //!   (the phone's or the memory card's, Settings' Save downloads to); [`Command::Reader`] turns the shown page's
 //!   reading view on or off (a script the engine runs in the page: the article alone, restyled in place).
 //!
+//! - **The GPU page path (1.12, GL3):** an engine drawing with OpenGL ES (`neowebe: renderer gles`) takes NEOWEB's
+//!   neoui protocol 1.26 buffers with [`func::BUFFERS`] instead of `SURFACE`'s rows (which it refuses). Its page
+//!   frames then stay in its GPU buffer: [`Event::Frame`] names [`GL_FRAME`], NEOWEB answers `FrameShown` at once, and
+//!   before it presents one of its buffers it asks for the newest page with [`func::FILL`] (the GPU copies it into the
+//!   buffer's rows; the call returns once it is in memory). The display scans the buffer out with no copy.
+//!
+//! - **Visibility (1.13, GL13):** [`Command::Visible`] tells the engine whether NEOWEB is on screen. Hidden, the
+//!   engine paints nothing and its pages stop animating (they had painted 17 fps behind Files' video); shown again,
+//!   it paints the page at once. An engine before 1.13 refuses the command, and NEOWEB ignores that.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -76,7 +86,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 11, 0);
+pub const VERSION: (u8, u8, u16) = (1, 13, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -86,6 +96,9 @@ pub const NO_TAB: u32 = u32::MAX;
 /// [`Event::Frame`]'s buffer for a page frame the engine composited straight into NEOWEB's surface rows (WB9b: given
 /// with `SURFACE` and a negative turn, the page's top row being −1 − turn); NEOWEB damages `dirty` there.
 pub const SURFACE_FRAME: u8 = 2;
+/// [`Event::Frame`]'s buffer for a page frame in the engine's GPU buffer (1.12, the GPU page path): NEOWEB answers
+/// `FrameShown` at once and fills its buffers with [`func::FILL`].
+pub const GL_FRAME: u8 = 3;
 /// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
 const PART_HEAD: usize = 5;
 /// The engine sends [`Event::HeapPressure`] when this share of its heap's maximum is allocated (1.10).
@@ -104,6 +117,23 @@ pub mod func {
     /// The direct video path (1.7): slot 0 NEOWEB's neoui surface chunk as a handle argument (an ordinary 0 stops
     /// it), 1 the surface's width (pixels a row), 2 its rows, 3 the turn (0 none, 1 a quarter clockwise: landscape).
     pub const SURFACE: i32 = 5;
+    /// The GPU page path (1.12): slot 0 one of NEOWEB's neoui 1.26 buffers as a handle argument, slot 1 its index |
+    /// the count << 8 | the page's rows skipped above the first written row << 16, slot 2 the buffer's width (pixels a
+    /// row), slot 3 the first buffer row the engine writes | how many << 16 (both even). Index 0 replaces the buffers
+    /// the engine had; an ordinary 0 in slot 0 with count 0 ends the path. `KErrNotSupported`: no GPU page path.
+    pub const BUFFERS: i32 = 6;
+    /// The GPU page path (1.12): slot 0 a buffer's index; completes once the newest page frame is in its rows.
+    pub const FILL: i32 = 7;
+}
+
+/// [`func::BUFFERS`]'s slot 1 (1.12).
+pub fn buffers_arg(index: u8, count: u8, skip: u8) -> i32 {
+    i32::from(index) | i32::from(count) << 8 | i32::from(skip) << 16
+}
+
+/// [`func::BUFFERS`]'s slot 1 back: (index, count, skip).
+pub fn buffers_parts(arg: i32) -> (u8, u8, u8) {
+    (arg as u8, (arg >> 8) as u8, (arg >> 16) as u8)
 }
 
 /// A rectangle in page pixels.
@@ -260,6 +290,8 @@ pub enum Command {
     Go(i32),
     /// The shown page's reading view on, or off again (1.11).
     Reader,
+    /// NEOWEB on screen or not (1.13).
+    Visible(bool),
 }
 
 /// What [`Command::MediaOp`] does.
@@ -363,7 +395,7 @@ pub enum Load {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Load(Load),
-    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
+    /// Frame `seq` is in buffer `buffer` (0 or 1, or [`SURFACE_FRAME`] or [`GL_FRAME`]), `width` × `height` pixels (rows [`FrameHeader::stride`] apart);
     /// `dirty` changed since the previous frame.
     Frame {
         seq: u32,
@@ -714,6 +746,7 @@ impl Command {
             Command::HistoryList => w.u8(33),
             Command::Go(n) => w.u8(34).i32(*n),
             Command::Reader => w.u8(35),
+            Command::Visible(on) => w.u8(36).u8(*on as u8),
         }
         .0
     }
@@ -828,6 +861,7 @@ impl Command {
             33 => Command::HistoryList,
             34 => Command::Go(r.i32()?),
             35 => Command::Reader,
+            36 => Command::Visible(r.bool()?),
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -1029,7 +1063,7 @@ impl Event {
             1 => Event::Frame {
                 seq: r.u32()?,
                 buffer: match r.u8()? {
-                    b @ (0 | 1 | SURFACE_FRAME) => b,
+                    b @ (0 | 1 | SURFACE_FRAME | GL_FRAME) => b,
                     _ => return Err(BadMessage),
                 },
                 width: r.u32()?,
@@ -1277,6 +1311,13 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn buffers_arg_round_trip() {
+        for (i, n, skip) in [(0, 3, 0), (2, 3, 1), (1, 2, 0)] {
+            assert_eq!(buffers_parts(buffers_arg(i, n, skip)), (i, n, skip));
+        }
+    }
+
+    #[test]
     fn commands_round_trip() {
         let all = vec![
             Command::Load("https://en.wikipedia.org/wiki/Яблоко".to_string()),
@@ -1375,6 +1416,7 @@ mod tests {
             Command::HistoryList,
             Command::Go(-3),
             Command::Reader,
+            Command::Visible(false),
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,
@@ -1411,6 +1453,18 @@ mod tests {
                     y: 0,
                     w: 1080,
                     h: 1749,
+                },
+            },
+            Event::Frame {
+                seq: 11,
+                buffer: GL_FRAME,
+                width: 1080,
+                height: 1748,
+                dirty: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1080,
+                    h: 1748,
                 },
             },
             Event::Url("file:///c:/pages/a.html".to_string()),
