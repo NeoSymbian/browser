@@ -282,6 +282,8 @@ pub struct GlesRenderingContext {
     fills: Sender<Fill>,
     /// fills completed by the fill thread and their time from the copy's flush to its fence
     copy_waits: Arc<Mutex<(u32, Duration)>>,
+    /// GL19: fences handed to the fill thread and not yet waited for and destroyed there
+    in_flight: Arc<std::sync::atomic::AtomicU32>,
     page: RefCell<Option<Page>>,
     times: RefCell<Times>,
     /// GL4: inline video's pictures to RGB before each paint (`None`: its program didn't build)
@@ -370,8 +372,9 @@ impl GlesRenderingContext {
         // before anything drawn after it), NEOWEB's FILL returns when the copy is in memory, as before
         let (fills, rx) = std::sync::mpsc::channel::<Fill>();
         let copy_waits = Arc::new(Mutex::new((0, Duration::ZERO)));
+        let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
         {
-            let (waits, display) = (copy_waits.clone(), dpy as usize);
+            let (waits, display, out) = (copy_waits.clone(), dpy as usize, in_flight.clone());
             let (wait, destroy) = (ext.egl_client_wait_sync, ext.egl_destroy_sync);
             std::thread::Builder::new()
                 .name("neowebe-fill".into())
@@ -391,6 +394,7 @@ impl GlesRenderingContext {
                         w.0 += 1;
                         w.1 += f.at.elapsed();
                         drop(w);
+                        out.fetch_sub(1, std::sync::atomic::Ordering::Release);
                         if r == EGL_CONDITION_SATISFIED_KHR {
                             f.m.complete(0);
                         } else {
@@ -419,6 +423,7 @@ impl GlesRenderingContext {
             probe,
             fills,
             copy_waits,
+            in_flight,
             page: RefCell::new(None),
             times: RefCell::new(Times::default()),
             video: RefCell::new(video),
@@ -468,6 +473,9 @@ impl GlesRenderingContext {
         let gl = &self.gl;
         let (w, h) = (size.width.max(1) as i32, size.height.max(1) as i32);
         if self.color.get() != 0 {
+            // GL19: nothing in flight and the FBO unbound before its storage goes (a resize)
+            self.quiesce();
+            gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
             gl.delete_textures(&[self.color.get()]);
             gl.delete_renderbuffers(&[self.depth.get()]);
         }
@@ -566,9 +574,24 @@ impl GlesRenderingContext {
         Ok(())
     }
 
+    /// GL19: the GPU idle and the fill thread done with every fence, before buffers, the FBO's storage or a
+    /// read-back's source change: gl14-gl18 died in Mesa (a freed submit's table) at an address-bar tap's Buffers off,
+    /// read-back and Resize. A second at most for the fill thread (its waits end once the GPU is idle).
+    fn quiesce(&self) {
+        self.gl.finish();
+        for _ in 0..1000 {
+            if self.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("neowebe: gpu: fill thread still waiting after 1 s");
+    }
+
     /// The GPU page path ends: NEOWEB's buffers are let go.
     pub fn end(&self) {
         if let Some(p) = self.page.borrow_mut().take() {
+            self.quiesce(); // GL19: no copy into them in flight
             for (buf, mem) in p.bufs.into_iter().flatten() {
                 self.gl.delete_buffers(&[buf]);
                 // SAFETY: a memory object this made
@@ -650,6 +673,8 @@ impl GlesRenderingContext {
         };
         let at = Instant::now();
         // the fill thread lives as long as this: a send fails only with it gone, and then m completes as it drops
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.fills.send(Fill {
             sync: sync as usize,
             m,
@@ -795,6 +820,7 @@ impl PageContext for GlesRenderingContext {
         if w == 0 || h == 0 {
             return None;
         }
+        self.quiesce(); // GL19: the read-back starts with nothing in flight
         let gl = &self.gl;
         gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.fbo);
         // rows bottom-up: the last one first into `dst`, then each row put in its place
