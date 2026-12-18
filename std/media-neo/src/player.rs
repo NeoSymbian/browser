@@ -718,6 +718,8 @@ fn video_thread(s: Arc<Shared>) {
     let mut dropped = 0u32;
     // WB7d: while pictures come late, H.264 pictures nothing refers to aren't decoded (video-sync.md step 3)
     let mut late = false;
+    // GL11: since when a due picture waits for the last one to be painted
+    let mut waiting: Option<Instant> = None;
     let mut stats = SyncStats::default();
     loop {
         let (g, t, playing) = {
@@ -829,6 +831,15 @@ fn video_thread(s: Arc<Shared>) {
                     continue;
                 }
                 Verdict::Show => {
+                    // GL11: the last picture isn't painted yet: this one waits for that paint (up to WAIT_PAINT),
+                    // not dropped at once, which tied the shown rate to every second picture (15 fps)
+                    if inline_busy(&s)
+                        && waiting.get_or_insert_with(Instant::now).elapsed() < WAIT_PAINT
+                    {
+                        s.wait(Duration::from_millis(2));
+                        continue;
+                    }
+                    waiting = None;
                     if present(&s, frames.pop_front().unwrap(), &mut convert, false) {
                         stats.shown(early);
                     } else {
@@ -954,6 +965,16 @@ fn present(s: &Shared, p: Pic, convert: &mut Recent, force: bool) -> bool {
     let handed = inline(s, p, force);
     convert.add(t0.elapsed().as_micros() as i64);
     handed
+}
+
+/// GL11: the longest a due picture waits for the last one's paint before it is dropped.
+const WAIT_PAINT: Duration = Duration::from_millis(50);
+
+/// GL11: inline video whose last picture isn't painted yet ([`inline`] would refuse the next).
+fn inline_busy(s: &Shared) -> bool {
+    s.renderer.is_some()
+        && !crate::surface::active()
+        && s.handed_at.load(Ordering::Relaxed) == crate::PAINTS.load(Ordering::Relaxed)
 }
 
 /// The picture to Servo's renderer (WebRender paints it in the page), unless the last one isn't painted yet (`force`:
