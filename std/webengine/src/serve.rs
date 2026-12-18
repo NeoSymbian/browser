@@ -891,6 +891,8 @@ struct Stats {
     direct: u32,
     /// of them read back from the GPU into a frame buffer (GL8: no page path from NEOWEB)
     read: u32,
+    /// GL13: of those, the one each gap between NEOWEB's buffers lets through (the rows resized)
+    read_gap: u32,
     paint: Duration,
     copy: Duration,
     /// GL9: the main thread's waits: for NEOWEB (a GPU page frame not filled yet), for Servo (no new frame), other
@@ -913,6 +915,11 @@ enum Idle {
 
 /// GL9: the longest a GPU page frame NEOWEB doesn't fill holds the next paint back.
 const GL_UNFILLED: Duration = Duration::from_millis(100);
+
+/// GL13: the longest the page waits for NEOWEB's buffers again after its GPU page path ended (the toolbar showing or
+/// hiding resizes the rows: NEOWEB gives the new rows' buffers once they held still, its SETTLE_MS later). One frame
+/// is read back for NEOWEB to show meanwhile; more cost this thread 100-160 ms each on the Pixel (3-7 per fling).
+const GL_REGAP: Duration = Duration::from_millis(1000);
 
 impl Stats {
     fn idle(&mut self, d: Duration, why: Idle) {
@@ -944,8 +951,8 @@ impl Stats {
                 self.direct,
                 if self.read > 0 {
                     format!(
-                        ", {} read back: NEOWEB gave no page path (its \"neoweb: gpu page path\" line says why)",
-                        self.read
+                        ", {} read back ({} between buffers): NEOWEB gave no page path (its \"neoweb: gpu page path\" line says why)",
+                        self.read, self.read_gap
                     )
                 } else {
                     String::new()
@@ -1173,6 +1180,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut stats = Stats::default();
     // GL9: the GPU page frame posted and not yet filled by NEOWEB, and when it was posted
     let mut gl_posted: Option<std::time::Instant> = None;
+    // GL13: the GPU page path ended this long ago, and whether a frame was read back since
+    let mut gl_gap: Option<(std::time::Instant, bool)> = None;
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
     let check_heap = std::path::Path::new("C:/neowebe.check").exists();
@@ -1244,6 +1253,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             let ops: Vec<_> = s.gl_ops.drain(..).collect();
             drop(s);
+            let was_gl = gl_page;
             for (m, op) in ops {
                 if gl_op(&*ctx, m, op, &mut gl_page, &mut pending)
                     && let Some(at) = gl_posted.take()
@@ -1254,6 +1264,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             if !gl_page {
                 gl_posted = None;
+            }
+            if was_gl && !gl_page {
+                gl_gap = Some((std::time::Instant::now(), false));
+            } else if gl_page {
+                gl_gap = None;
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
@@ -1535,6 +1550,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 .is_none_or(|at| at.elapsed() >= GL_UNFILLED)
                 .then_some(0),
             Some(_) => buffers.surface.is_none().then_some(0),
+            None if gl_gap.is_some_and(|(at, read)| read && at.elapsed() < GL_REGAP) => None,
             None => buffers.free(),
         };
         if pending
@@ -1632,6 +1648,10 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 && let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H)
             {
                 stats.add(t1 - t0, t1.elapsed(), false);
+                if let Some((_, read)) = &mut gl_gap {
+                    stats.read_gap += u32::from(!*read);
+                    *read = true;
+                }
                 check(&"after copy");
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.held[i] = Some(buffers.seq);
