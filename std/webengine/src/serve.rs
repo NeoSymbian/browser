@@ -1102,6 +1102,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             .name("neoweb-ipc".into())
             .stack_size(64 * 1024)
             .spawn(move || {
+                // GL12: each NEOWEB request (FILL, FrameShown, the next event) wakes this thread; at Servo's priority
+                // it waited for a 20 ms timeslice of Servo's busy threads to end (EKA2 round-robin), now it is the
+                // painter's
+                #[cfg(gles)]
+                crate::gles::raise_priority();
                 let server = match Server::create(neoweb_proto::SERVER_NAME) {
                     Ok(s) => s,
                     Err(e) => {
