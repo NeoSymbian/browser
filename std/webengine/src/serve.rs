@@ -1182,6 +1182,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut gl_posted: Option<std::time::Instant> = None;
     // GL13: the GPU page path ended this long ago, and whether a frame was read back since
     let mut gl_gap: Option<(std::time::Instant, bool)> = None;
+    // GL13: NEOWEB on screen (1.13): hidden, nothing is painted
+    let mut visible = true;
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
     let check_heap = std::path::Path::new("C:/neowebe.check").exists();
@@ -1397,6 +1399,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 | Command::Choose { .. }
                 | Command::Files { .. }
                 | Command::Clipboard { .. }) => answer(&delegate, c),
+                // GL13: Servo's hidden webviews tick no animations (Wikipedia's asked 17 scenes a second behind Files)
+                Command::Visible(v) => {
+                    println!("neowebe: {}", if v { "shown" } else { "hidden: no paints" });
+                    visible = v;
+                    for t in &delegate.tabs.borrow().list {
+                        if v { t.view.show() } else { t.view.hide() }
+                    }
+                    pending |= v;
+                }
                 cmd => {
                     let tabs = delegate.tabs.borrow();
                     let Some(view) = tabs.shown_view().cloned() else {
@@ -1554,6 +1565,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             None => buffers.free(),
         };
         if pending
+            && visible
             && !direct
             && let Some(webview) = &view
             && let Some(i) = free

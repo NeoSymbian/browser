@@ -1832,11 +1832,18 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         // ui.md: a hidden page pauses its media
-                        AppEvent::Visible(false) if m.playing() => m.out.push(Command::MediaOp {
-                            op: MediaOp::Pause,
-                            value: 0,
-                        }),
+                        AppEvent::Visible(false) => {
+                            if m.playing() {
+                                m.out.push(Command::MediaOp {
+                                    op: MediaOp::Pause,
+                                    value: 0,
+                                });
+                            }
+                            // GL13: hidden, the engine stops painting (an engine before 1.13 refuses: no matter)
+                            let _ = connection.send(Command::Visible(false));
+                        }
                         AppEvent::Visible(true) => {
+                            let _ = connection.send(Command::Visible(true));
                             if !core::mem::replace(&mut m.owner.jobs.shown, true)
                                 && matches!(connection, Connection::Offline)
                             {
