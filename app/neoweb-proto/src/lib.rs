@@ -74,6 +74,15 @@
 //!   engine paints nothing and its pages stop animating (they had painted 17 fps behind Files' video); shown again,
 //!   it paints the page at once. An engine before 1.13 refuses the command, and NEOWEB ignores that.
 //!
+//! - **The page plane (1.14, GL5):** on top of the GPU page path, NEOWEB hands the engine its neoui video plane's
+//!   XRGB8888 buffers ([`func::PLANE`]: neoui `VIDEO_BUFFERS`, rows 64-byte aligned, which a GPU can draw into), the
+//!   page's width and its visible rows (an even count) from the page's top row: plane row `y` is page row `y`. The engine's WebRender then draws each page frame straight into a free one (no copy) and,
+//!   once the GPU is done, sends [`Event::Frame`] with buffer [`PLANE_FRAME`] `| index`; NEOWEB shows it with neoui
+//!   `VIDEO_SHOW` over the page rows and answers `FrameShown` when the shell gives the buffer back (`Released`), or
+//!   at once when it can't show it (then a `FILL` copies that frame into its own buffer, as in 1.12). The engine
+//!   paints only into planes NEOWEB doesn't hold. `FILL` and read-backs take the newest frame from wherever it is.
+//!   An engine before 1.14 (or on SWGL) refuses `PLANE` with `KErrNotSupported`: the 1.12 path goes on.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -86,7 +95,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 13, 0);
+pub const VERSION: (u8, u8, u16) = (1, 14, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -99,6 +108,13 @@ pub const SURFACE_FRAME: u8 = 2;
 /// [`Event::Frame`]'s buffer for a page frame in the engine's GPU buffer (1.12, the GPU page path): NEOWEB answers
 /// `FrameShown` at once and fills its buffers with [`func::FILL`].
 pub const GL_FRAME: u8 = 3;
+/// [`Event::Frame`]'s buffer for a page frame in NEOWEB's display-plane buffer `buffer & 3` of set `buffer >> 2 & 3`
+/// (1.14, the page plane; the sets counted mod 4 by `func::PLANE` index-0 calls since the session began, so a frame
+/// of a set NEOWEB has replaced is told apart): NEOWEB shows it with neoui `VIDEO_SHOW` and answers `FrameShown` once
+/// the shell released it.
+pub const PLANE_FRAME: u8 = 0x10;
+/// The most page-plane buffers ([`func::PLANE`]'s count; neoui's `VIDEO_COUNT`).
+pub const PLANES: usize = 3;
 /// A part's head (1.8): the event's tab (`u32`), then 1 when more parts follow (`u8`).
 const PART_HEAD: usize = 5;
 /// The engine sends [`Event::HeapPressure`] when this share of its heap's maximum is allocated (1.10).
@@ -124,6 +140,11 @@ pub mod func {
     pub const BUFFERS: i32 = 6;
     /// The GPU page path (1.12): slot 0 a buffer's index; completes once the newest page frame is in its rows.
     pub const FILL: i32 = 7;
+    /// The page plane (1.14): slot 0 one of NEOWEB's neoui video-plane buffers (XRGB8888) as a handle argument,
+    /// slot 1 its index | the count << 8, slot 2 the width | the rows << 16 (pixels), slot 3 the bytes a row (a
+    /// multiple of 64). Index 0 replaces the planes the engine had; an ordinary 0 in slot 0 with count 0 ends them.
+    /// `KErrNotSupported`: no page plane (no GPU page path, or no buffer import).
+    pub const PLANE: i32 = 8;
 }
 
 /// [`func::BUFFERS`]'s slot 1 (1.12).

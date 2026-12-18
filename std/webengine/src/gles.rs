@@ -9,6 +9,12 @@
 //!   chunk), which the display scans out with no copy. A6xx render targets need a 64-byte row pitch and the phone's
 //!   rows are 4320 bytes, so WebRender can't draw into the buffer itself: the copy writes it as a storage buffer.
 //!
+//! - **the page plane** (protocol 1.14, GL5): NEOWEB's neoui video-plane buffers (XRGB8888, rows a multiple of 64
+//!   bytes) imported as EGL images: WebRender draws each frame straight into a free one, rows top-down, and the
+//!   display scans it out as a plane over the page rows. No copy; the two paths above take the newest frame from it.
+//!
+//! WebRender draws top-down (Servo's `surface_origin_is_top_left`), so the FBO's first row is the page's top too.
+//!
 //! The engine picks it at start unless the file `C:/neowebe.swgl` exists; any failure (no GPU on QEMU `virt`, EGL or a
 //! shader) falls back to SWGL.
 
@@ -33,6 +39,7 @@ const EGL_OPENGL_ES_API: u32 = 0x30A0;
 const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
 const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
 const EGL_NONE: i32 = 0x3038;
+const EGL_EXTENSIONS: i32 = 0x3055;
 
 const SHADER_STORAGE_BUFFER: u32 = 0x90D2;
 const COMPUTE_SHADER: u32 = 0x91B9;
@@ -49,6 +56,21 @@ const EGL_SYNC_FENCE_KHR: u32 = 0x30F9;
 const EGL_CONDITION_SATISFIED_KHR: i32 = 0x30F6;
 const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: i32 = 0x0001;
 const KERR_TIMED_OUT: i32 = -33;
+const EGL_WIDTH: i32 = 0x3057;
+const EGL_HEIGHT: i32 = 0x3056;
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: i32 = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: i32 = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: i32 = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: i32 = 0x3274;
+/// DRM's ARGB8888 ('AR24'): bytes B, G, R, A, as the display's XRGB8888 (the alpha it ignores); a format freedreno
+/// renders to
+const DRM_FORMAT_ARGB8888: i32 = 0x3432_5241;
+
+type CreateImage =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const i32) -> *mut c_void;
+type DestroyImage = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+type TargetTexture = unsafe extern "C" fn(u32, *mut c_void);
 
 unsafe extern "C" {
     fn eglGetPlatformDisplay(
@@ -74,6 +96,7 @@ unsafe extern "C" {
     fn eglGetError() -> i32;
     fn eglDestroyContext(dpy: *mut c_void, ctx: *mut c_void) -> u32;
     fn eglTerminate(dpy: *mut c_void) -> u32;
+    fn eglQueryString(dpy: *mut c_void, name: i32) -> *const c_char;
     /// fork/mesa neosymbian/neodrm: a prime fd for a chunk handle, which it takes over
     fn neodrm_prime_fd_from_chunk(chunk: i32) -> i32;
     /// neodrm's `close` (Mesa's calls are renamed to it)
@@ -111,6 +134,8 @@ struct Ext {
     egl_destroy_sync: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
     /// GL_EXT_disjoint_timer_query: the GPU time of a paint (`None` without it)
     timer: Option<Timer>,
+    /// GL5: EGL_EXT_image_dma_buf_import + GL_OES_EGL_image, for the page plane (`None`: no page plane)
+    image: Option<(CreateImage, DestroyImage, TargetTexture)>,
 }
 
 pub(crate) struct Timer {
@@ -133,7 +158,36 @@ macro_rules! load {
 }
 
 impl Ext {
-    fn load(extensions: &str) -> Result<Self, String> {
+    fn load(extensions: &str, dpy: *mut c_void) -> Result<Self, String> {
+        // SAFETY: a display this process initialized; EGL's static string
+        let egl_extensions = unsafe {
+            let p = eglQueryString(dpy, EGL_EXTENSIONS);
+            if p.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        let image = if egl_extensions.contains("EGL_EXT_image_dma_buf_import")
+            && extensions.contains("GL_OES_EGL_image")
+        {
+            let f = [
+                "eglCreateImageKHR",
+                "eglDestroyImageKHR",
+                "glEGLImageTargetTexture2DOES",
+            ]
+            .map(proc_address);
+            // SAFETY: Mesa's entry points of those names, whose C signatures the types declare
+            (!f.iter().any(|p| p.is_null())).then(|| unsafe {
+                (
+                    std::mem::transmute::<*const c_void, CreateImage>(f[0]),
+                    std::mem::transmute::<*const c_void, DestroyImage>(f[1]),
+                    std::mem::transmute::<*const c_void, TargetTexture>(f[2]),
+                )
+            })
+        } else {
+            None
+        };
         let timer = if extensions.contains("GL_EXT_disjoint_timer_query") {
             Some(Timer {
                 gen_queries: load!("glGenQueriesEXT"),
@@ -160,21 +214,23 @@ impl Ext {
             egl_client_wait_sync: load!("eglClientWaitSyncKHR"),
             egl_destroy_sync: load!("eglDestroySyncKHR"),
             timer,
+            image,
         })
     }
 }
 
-/// The copy into NEOWEB's buffers: one invocation a pixel, the FBO's row `fbo_h - 1 - skip - y` into buffer row `y`
-/// of the bound range, as XRGB8888 (`0x00RRGGBB`).
+/// The copy into NEOWEB's buffers: one invocation a pixel, the newest frame's row `skip + y` (rows top-down, GL5) into
+/// buffer row `y` of the bound range, as XRGB8888 (`0x00RRGGBB`). A plane's texture is BGRA in memory, but GL samples
+/// it as RGBA like the FBO's.
 const COPY_SHADER: &str = "#version 310 es
 layout(local_size_x = 64, local_size_y = 1) in;
 layout(std430, binding = 0) writeonly buffer Rows { uint px[]; };
 uniform highp sampler2D src;
-uniform ivec4 geo; // width, rows, stride (pixels), the FBO row of buffer row 0
+uniform ivec4 geo; // width, rows, stride (pixels), the source row of buffer row 0
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= geo.x || p.y >= geo.y) return;
-    uvec4 c = uvec4(texelFetch(src, ivec2(p.x, geo.w - p.y), 0) * 255.0 + 0.5);
+    uvec4 c = uvec4(texelFetch(src, ivec2(p.x, geo.w + p.y), 0) * 255.0 + 0.5);
     px[p.y * geo.z + p.x] = (c.r << 16) | (c.g << 8) | c.b;
 }
 ";
@@ -220,11 +276,21 @@ pub(crate) fn handles() -> i32 {
     process
 }
 
-/// GL7: a FILL whose copy is on the GPU: its EGL fence (an `EGLSync`), the message, when the copy was flushed.
+/// GL7: GPU work NEOWEB waits for (a FILL's copy; GL5: a frame drawn into a plane): its EGL fence (an `EGLSync`),
+/// what to do once it is done (true) or failed, and when it was flushed.
 struct Fill {
     sync: usize,
-    m: Message,
+    done: Box<dyn FnOnce(bool) + Send>,
     at: Instant,
+    /// GL5: a plane frame's fence (counted apart)
+    plane: bool,
+}
+
+/// GL5: one of NEOWEB's display-plane buffers as an EGL image, its texture and the FBO WebRender draws into.
+struct Plane {
+    image: *mut c_void,
+    tex: u32,
+    fbo: u32,
 }
 
 /// NEOWEB's buffers on the GPU page path.
@@ -280,8 +346,17 @@ pub struct GlesRenderingContext {
     probe: u32,
     /// GL7: FILLs whose copy is on the GPU, for the fill thread to complete once it is in memory
     fills: Sender<Fill>,
-    /// fills completed by the fill thread and their time from the copy's flush to its fence
+    /// fills completed by the fill thread and their time from the copy's flush to its fence; GL5: the same for plane
+    /// frames
     copy_waits: Arc<Mutex<(u32, Duration)>>,
+    plane_waits: Arc<Mutex<(u32, Duration)>>,
+    /// GL5: the page plane's buffers (by index), their size, and the depth-stencil renderbuffer they share
+    planes: RefCell<Vec<Option<Plane>>>,
+    plane_size: Cell<(i32, i32)>,
+    plane_depth: Cell<u32>,
+    /// GL5: the plane the next paint draws into (`None`: the FBO), and where the newest frame is
+    target: Cell<Option<usize>>,
+    newest: Cell<Option<usize>>,
     page: RefCell<Option<Page>>,
     times: RefCell<Times>,
     /// GL4: inline video's pictures to RGB before each paint (`None`: its program didn't build)
@@ -360,7 +435,7 @@ impl GlesRenderingContext {
             .collect::<Vec<_>>()
             .join(" ");
         println!("neowebe: gles {renderer}, {version}");
-        let ext = Ext::load(&extensions).map_err(&fail)?;
+        let ext = Ext::load(&extensions, dpy).map_err(&fail)?;
         let copy = compile_copy(&*gl, COPY_SHADER).map_err(&fail)?;
         let probe = compile_copy(&*gl, PROBE_SHADER).map_err(&fail)?;
         let video = crate::video::Video::new(&*gl, dpy, &extensions, proc_address)
@@ -370,8 +445,9 @@ impl GlesRenderingContext {
         // before anything drawn after it), NEOWEB's FILL returns when the copy is in memory, as before
         let (fills, rx) = std::sync::mpsc::channel::<Fill>();
         let copy_waits = Arc::new(Mutex::new((0, Duration::ZERO)));
+        let plane_waits = Arc::new(Mutex::new((0, Duration::ZERO)));
         {
-            let (waits, display) = (copy_waits.clone(), dpy as usize);
+            let (waits, pwaits, display) = (copy_waits.clone(), plane_waits.clone(), dpy as usize);
             let (wait, destroy) = (ext.egl_client_wait_sync, ext.egl_destroy_sync);
             std::thread::Builder::new()
                 .name("neowebe-fill".into())
@@ -387,16 +463,15 @@ impl GlesRenderingContext {
                             destroy(dpy, sync);
                             r
                         };
-                        let mut w = waits.lock().unwrap();
+                        let mut w = if f.plane { pwaits.lock() } else { waits.lock() }.unwrap();
                         w.0 += 1;
                         w.1 += f.at.elapsed();
                         drop(w);
-                        if r == EGL_CONDITION_SATISFIED_KHR {
-                            f.m.complete(0);
-                        } else {
-                            println!("neowebe: gpu page path: copy fence {r:#x}");
-                            f.m.complete(KERR_TIMED_OUT);
+                        let ok = r == EGL_CONDITION_SATISFIED_KHR;
+                        if !ok {
+                            println!("neowebe: gpu page path: fence {r:#x}");
                         }
+                        (f.done)(ok);
                     }
                 })
                 .map_err(|e| fail(format!("fill thread: {e}")))?;
@@ -419,6 +494,12 @@ impl GlesRenderingContext {
             probe,
             fills,
             copy_waits,
+            plane_waits,
+            planes: RefCell::new(Vec::new()),
+            plane_size: Cell::new((0, 0)),
+            plane_depth: Cell::new(0),
+            target: Cell::new(None),
+            newest: Cell::new(None),
             page: RefCell::new(None),
             times: RefCell::new(Times::default()),
             video: RefCell::new(video),
@@ -596,22 +677,22 @@ impl GlesRenderingContext {
         let Some((buf, _)) = p.bufs.get(index).copied().flatten() else {
             return Err(("no such buffer".into(), m));
         };
-        let size = self.size.get();
-        let w = (size.width as usize).min(p.width);
-        let rows = p.rows.min((size.height as usize).saturating_sub(p.skip));
+        let (tex, sw, sh) = self.newest_frame();
+        let w = (sw as usize).min(p.width);
+        let rows = p.rows.min((sh as usize).saturating_sub(p.skip));
         let gl = &self.gl;
         let stride = p.width * 4;
         gl.use_program(self.copy);
         gl.active_texture(gl::TEXTURE0);
-        gl.bind_texture(gl::TEXTURE_2D, self.color.get());
+        gl.bind_texture(gl::TEXTURE_2D, tex);
         gl.uniform_1i(self.copy_src, 0);
-        // GL's rows are bottom-up: buffer row 0 is the FBO's row h - 1 - skip
+        // GL5: rows top-down: buffer row 0 is the frame's row `skip`
         gl.uniform_4i(
             self.copy_geo,
             w as i32,
             rows as i32,
             p.width as i32,
-            size.height as i32 - 1 - p.skip as i32,
+            p.skip as i32,
         );
         // SAFETY: GLES 3.1 calls on the buffer imported for `index`; the range lies inside its storage. The EGL fence
         // flushes the copy to the GPU (it is made in this thread's current context)
@@ -652,10 +733,215 @@ impl GlesRenderingContext {
         // the fill thread lives as long as this: a send fails only with it gone, and then m completes as it drops
         let _ = self.fills.send(Fill {
             sync: sync as usize,
-            m,
+            done: Box::new(move |ok| m.complete(if ok { 0 } else { KERR_TIMED_OUT })),
             at,
+            plane: false,
         });
         Ok(())
+    }
+
+    /// GL5: the newest frame's texture and size: a plane's, or the FBO's.
+    fn newest_frame(&self) -> (u32, u32, u32) {
+        if let Some(i) = self.newest.get()
+            && let Some(Some(p)) = self.planes.borrow().get(i)
+        {
+            let (w, h) = self.plane_size.get();
+            return (p.tex, w as u32, h as u32);
+        }
+        let size = self.size.get();
+        (self.color.get(), size.width, size.height)
+    }
+
+    /// GL5's `func::PLANE`: NEOWEB's display-plane buffer `index` of `count` (a chunk handle this takes over), `w` x
+    /// `h` pixels, `stride` bytes a row, as a target WebRender draws into. Index 0 replaces the planes held.
+    pub fn plane(
+        &self,
+        index: usize,
+        count: usize,
+        chunk: i32,
+        (w, h, stride): (i32, i32, i32),
+    ) -> Result<(), String> {
+        let close = || {
+            // SAFETY: the handle is ours to close: as a neodrm fd, closed at once
+            unsafe {
+                let fd = neodrm_prime_fd_from_chunk(chunk);
+                if fd >= 0 {
+                    neosymbian_close(fd);
+                }
+            }
+        };
+        let Some((create, _, target)) = self.ext.image else {
+            close();
+            return Err("no EGL image import".into());
+        };
+        if index == 0 {
+            self.end_planes();
+            *self.planes.borrow_mut() = (0..count).map(|_| None).collect();
+            self.plane_size.set((w, h));
+        }
+        if index >= self.planes.borrow().len()
+            || self.plane_size.get() != (w, h)
+            || w <= 0
+            || h <= 0
+        {
+            close();
+            return Err("planes out of order".into());
+        }
+        let gl = &self.gl;
+        if index == 0 {
+            let depth = gl.gen_renderbuffers(1)[0];
+            gl.bind_renderbuffer(gl::RENDERBUFFER, depth);
+            gl.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH24_STENCIL8, w, h);
+            gl.bind_renderbuffer(gl::RENDERBUFFER, 0);
+            self.plane_depth.set(depth);
+        }
+        // SAFETY: neodrm takes the handle over; the image holds the buffer once made, so the fd is closed after
+        let fd = unsafe { neodrm_prime_fd_from_chunk(chunk) };
+        if fd < 0 {
+            return Err(format!("prime fd: {fd}"));
+        }
+        let attribs = [
+            EGL_WIDTH,
+            w,
+            EGL_HEIGHT,
+            h,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            DRM_FORMAT_ARGB8888,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            stride,
+            EGL_NONE,
+        ];
+        // SAFETY: EGL_NO_CONTEXT and no client buffer, as dma-buf import wants; the list ends in EGL_NONE
+        let image = unsafe {
+            let image = create(
+                self.dpy,
+                std::ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                std::ptr::null_mut(),
+                attribs.as_ptr(),
+            );
+            neosymbian_close(fd);
+            image
+        };
+        if image.is_null() {
+            // SAFETY: plain EGL
+            return Err(format!("plane {index}: eglCreateImage {:#x}", unsafe {
+                eglGetError()
+            }));
+        }
+        let _ = gl.get_error();
+        let tex = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, tex);
+        // SAFETY: an image of this display, a texture of this context
+        unsafe { target(gl::TEXTURE_2D, image) };
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+        gl.tex_parameter_i(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+        gl.bind_texture(gl::TEXTURE_2D, 0);
+        let fbo = gl.gen_framebuffers(1)[0];
+        gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+        gl.framebuffer_texture_2d(
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::TEXTURE_2D,
+            tex,
+            0,
+        );
+        gl.framebuffer_renderbuffer(
+            gl::FRAMEBUFFER,
+            gl::DEPTH_STENCIL_ATTACHMENT,
+            gl::RENDERBUFFER,
+            self.plane_depth.get(),
+        );
+        let status = gl.check_frame_buffer_status(gl::FRAMEBUFFER);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        let plane = Plane { image, tex, fbo };
+        let e = gl.get_error();
+        if status != gl::FRAMEBUFFER_COMPLETE || e != gl::NO_ERROR {
+            self.drop_plane(plane);
+            return Err(format!(
+                "plane {index} {w}x{h}: status {status:#x}, GL error {e:#x}"
+            ));
+        }
+        self.planes.borrow_mut()[index] = Some(plane);
+        Ok(())
+    }
+
+    fn drop_plane(&self, p: Plane) {
+        self.gl.delete_framebuffers(&[p.fbo]);
+        self.gl.delete_textures(&[p.tex]);
+        if let Some((_, destroy, _)) = self.ext.image {
+            // SAFETY: an image this made on this display
+            unsafe { destroy(self.dpy, p.image) };
+        }
+    }
+
+    /// GL5: the page plane ends (NEOWEB's buffers let go); the next paint draws into the FBO again.
+    pub fn end_planes(&self) {
+        // the newest frame into the FBO first: a FILL or a read-back before the next paint takes it from there
+        if let Some(i) = self.newest.get()
+            && let Some(Some(p)) = self.planes.borrow().get(i)
+        {
+            let (w, h) = self.plane_size.get();
+            let size = self.size2d().to_i32();
+            let (w, h) = (w.min(size.width), h.min(size.height));
+            let gl = &self.gl;
+            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, p.fbo);
+            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, self.fbo);
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, gl::COLOR_BUFFER_BIT, gl::NEAREST);
+            gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        }
+        let planes = std::mem::take(&mut *self.planes.borrow_mut());
+        for p in planes.into_iter().flatten() {
+            self.drop_plane(p);
+        }
+        if self.plane_depth.get() != 0 {
+            self.gl.delete_renderbuffers(&[self.plane_depth.replace(0)]);
+        }
+        self.target.set(None);
+        self.newest.set(None);
+    }
+
+    /// GL5: how many planes are in (all of them), 0 without the page plane.
+    pub fn planes(&self) -> usize {
+        let p = self.planes.borrow();
+        if p.iter().all(Option::is_some) {
+            p.len()
+        } else {
+            0
+        }
+    }
+
+    /// GL5: the next paint draws into plane `i` (`None`: the FBO).
+    pub fn draw_into(&self, i: Option<usize>) {
+        self.target
+            .set(i.filter(|&i| matches!(self.planes.borrow().get(i), Some(Some(_)))));
+    }
+
+    /// GL5: the frame just painted into a plane goes to the fill thread's wait; `done` runs once the GPU drew it.
+    pub fn plane_done(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        let none = [EGL_NONE];
+        // SAFETY: a fence on this display, made and flushed on this thread with its context current (GL18's rule)
+        let sync = unsafe {
+            let sync = (self.ext.egl_create_sync)(self.dpy, EGL_SYNC_FENCE_KHR, none.as_ptr());
+            if !sync.is_null() {
+                (self.ext.egl_client_wait_sync)(self.dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0);
+            }
+            sync
+        };
+        if sync.is_null() {
+            done(false);
+            return;
+        }
+        let _ = self.fills.send(Fill {
+            sync: sync as usize,
+            done,
+            at: Instant::now(),
+            plane: true,
+        });
     }
 
     /// The timing line, every 2 s while frames come.
@@ -673,12 +959,14 @@ impl GlesRenderingContext {
             "-".into()
         };
         let waits = std::mem::take(&mut *self.copy_waits.lock().unwrap());
+        let pwaits = std::mem::take(&mut *self.plane_waits.lock().unwrap());
         let probe = self.probe().map_or("-".into(), |d| {
             format!("{:.2}", d.as_micros() as f64 / 1000.0)
         });
         println!(
             "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, flush avg {:.1} ms; fill {} cpu avg {:.1} ms, \
-             copy {} in memory after avg {:.1} ms; probe {probe} ms; read {} avg {:.1} ms; handles {}",
+             copy {} in memory after avg {:.1} ms; plane {} drawn after avg {:.1} ms; probe {probe} ms; read {} avg {:.1} ms; \
+             handles {}",
             t.paints,
             span.as_millis(),
             t.paints as f64 / span.as_secs_f64(),
@@ -687,6 +975,8 @@ impl GlesRenderingContext {
             avg(t.copy_cpu, t.fills),
             waits.0,
             avg(waits.1, waits.0),
+            pwaits.0,
+            avg(pwaits.1, pwaits.0),
             t.reads,
             avg(t.read, t.reads),
             handles(),
@@ -790,28 +1080,33 @@ impl PageContext for GlesRenderingContext {
         max_h: u32,
     ) -> Option<(u32, u32)> {
         let t = Instant::now();
-        let size = self.size.get();
-        let (w, h) = (size.width.min(max_w), size.height.min(max_h));
+        // GL5: the newest frame (a plane's or the FBO's), rows top-down
+        let (fbo, (sw, sh)) = match self.newest.get().and_then(|i| {
+            self.planes
+                .borrow()
+                .get(i)
+                .and_then(|p| p.as_ref().map(|p| p.fbo))
+        }) {
+            Some(fbo) => {
+                let (w, h) = self.plane_size.get();
+                (fbo, (w as u32, h as u32))
+            }
+            None => (self.fbo, (self.size.get().width, self.size.get().height)),
+        };
+        let (w, h) = (sw.min(max_w), sh.min(max_h));
         if w == 0 || h == 0 {
             return None;
         }
         let gl = &self.gl;
+        gl.bind_framebuffer(gl::READ_FRAMEBUFFER, fbo);
+        let pixels = gl.read_pixels(0, 0, w as i32, h as i32, gl::RGBA, gl::UNSIGNED_BYTE);
         gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.fbo);
-        // rows bottom-up: the last one first into `dst`, then each row put in its place
-        let pixels = gl.read_pixels(
-            0,
-            (size.height - h) as i32,
-            w as i32,
-            h as i32,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-        );
         if pixels.len() < (w * h * 4) as usize {
             return None;
         }
         let row = w as usize * 4;
         for y in 0..h as usize {
-            let src = &pixels[(h as usize - 1 - y) * row..][..row];
+            let src = &pixels[y * row..][..row];
             // SAFETY: dst holds max_h rows of dst_stride >= 4 * max_w bytes (the frame chunk's buffer)
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(y * dst_stride), row) };
         }
@@ -846,7 +1141,16 @@ impl RenderingContext for GlesRenderingContext {
         if let Some(v) = self.video.borrow_mut().as_mut() {
             v.convert(&*self.gl, self.ext.timer.as_ref());
         }
-        self.gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        // GL5: into the plane chosen for this paint, else the FBO; that is where the newest frame is then
+        let fbo = self.target.get().and_then(|i| {
+            self.planes
+                .borrow()
+                .get(i)
+                .and_then(|p| p.as_ref().map(|p| p.fbo))
+        });
+        self.gl
+            .bind_framebuffer(gl::FRAMEBUFFER, fbo.unwrap_or(self.fbo));
+        self.newest.set(fbo.and(self.target.get()));
         self.rendered.set(true);
         let mut t = self.times.borrow_mut();
         t.since.get_or_insert_with(Instant::now);
@@ -900,6 +1204,11 @@ impl RenderingContext for GlesRenderingContext {
 
     fn present(&self) {}
 
+    /// GL5: the planes are scanned out top-down; the FBO and the copies follow
+    fn surface_origin_is_top_left(&self) -> bool {
+        true
+    }
+
     fn make_current(&self) -> Result<(), surfman::Error> {
         // SAFETY: the display and context this owns
         let ok = unsafe {
@@ -928,6 +1237,7 @@ impl RenderingContext for GlesRenderingContext {
 impl Drop for GlesRenderingContext {
     fn drop(&mut self) {
         self.end();
+        self.end_planes();
         // SAFETY: the display and context this made
         unsafe {
             eglMakeCurrent(
