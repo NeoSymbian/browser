@@ -47,6 +47,7 @@ const ALREADY_SIGNALED: u32 = 0x911A;
 const CONDITION_SATISFIED: u32 = 0x911C;
 const EGL_SYNC_FENCE_KHR: u32 = 0x30F9;
 const EGL_CONDITION_SATISFIED_KHR: i32 = 0x30F6;
+const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: i32 = 0x0001;
 const KERR_TIMED_OUT: i32 = -33;
 
 unsafe extern "C" {
@@ -639,6 +640,14 @@ impl GlesRenderingContext {
         if sync.is_null() {
             return Err(("copy fence: eglCreateSyncKHR failed".into(), m));
         }
+        // GL18: the fence flushed here, on the context's thread (a 0 timeout returns at once): unflushed, the fill
+        // thread's wait flushed it from there (freedreno's fence_flush with no context: its batch and the deferred
+        // submits), and the batch's last reference could go there too, freeing a submit Main still used (Mesa's
+        // hash_table_search on a freed table, at an address-bar tap while video played)
+        // SAFETY: the fence made above, on this display, with this thread's context current
+        unsafe {
+            (self.ext.egl_client_wait_sync)(self.dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0)
+        };
         let at = Instant::now();
         // the fill thread lives as long as this: a send fails only with it gone, and then m completes as it drops
         let _ = self.fills.send(Fill {
