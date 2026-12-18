@@ -691,6 +691,7 @@ impl GlesRenderingContext {
             avg(t.read, t.reads),
             handles(),
         );
+        println!("neowebe: objects {}", crate::neodiag::line());
         // GL7: where the painter's thread meets the kernel (calls/total us per NeoGpu control since the last line)
         let mut drm = [0u8; 200];
         // SAFETY: neodrm writes at most `len` bytes, NUL included, and returns the text's length

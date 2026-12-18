@@ -19,6 +19,8 @@ mod downloads;
 #[cfg(gles)]
 mod gles;
 mod logins;
+#[cfg(gles)]
+mod neodiag;
 mod random;
 mod resources;
 mod serve;
