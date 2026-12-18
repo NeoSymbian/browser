@@ -1274,6 +1274,27 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
+        // GL14: NEOWEB's buffers gone (its toolbar comes or goes), the page it showed into a frame buffer as it is in
+        // the FBO, now, before the Resize that follows remakes the FBO: no paint at the new size (its whole raster
+        // made the read 360-480 ms), and none until the new buffers come (GL_REGAP)
+        if let Some((_, read @ false)) = &mut gl_gap
+            && let Some(i) = buffers.free()
+        {
+            let t = std::time::Instant::now();
+            // SAFETY: buffer i is inside the chunk (FrameHeader::layout), MAX_H rows of `stride` bytes, not held
+            let dst = unsafe { chunk.base().add(header.offsets[i] as usize) };
+            if let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H) {
+                stats.add(Duration::ZERO, t.elapsed(), false);
+                stats.read_gap += 1;
+                *read = true;
+                buffers.seq = buffers.seq.wrapping_add(1);
+                buffers.held[i] = Some(buffers.seq);
+                delegate.post(
+                    delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
+                    copied(buffers.seq, i, w, h),
+                );
+            }
+        }
         for cmd in cmds {
             let name = format!("{cmd:?}");
             // never slice inside a character (a command can carry any text)
@@ -1669,18 +1690,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 buffers.held[i] = Some(buffers.seq);
                 delegate.post(
                     delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
-                    Event::Frame {
-                        seq: buffers.seq,
-                        buffer: i as u8,
-                        width: w,
-                        height: h,
-                        dirty: Rect {
-                            x: 0,
-                            y: 0,
-                            w: w as i32,
-                            h: h as i32,
-                        },
-                    },
+                    copied(buffers.seq, i, w, h),
                 );
             }
         }
@@ -1738,6 +1748,22 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 /// GL3: one GPU page path call on the main thread; its answer to NEOWEB.
 /// A GL3 op, its message completed (GL7: a FILL's once the copy is in memory, on the fill thread). GL9: true for a
 /// FILL whose copy is on its way.
+/// A whole frame NEOWEB reads from frame buffer `i`.
+fn copied(seq: u32, i: usize, w: u32, h: u32) -> Event {
+    Event::Frame {
+        seq,
+        buffer: i as u8,
+        width: w,
+        height: h,
+        dirty: Rect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        },
+    }
+}
+
 fn gl_op(
     ctx: &dyn crate::swgl::PageContext,
     m: Message,

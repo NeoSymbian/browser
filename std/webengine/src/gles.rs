@@ -422,8 +422,35 @@ impl GlesRenderingContext {
             times: RefCell::new(Times::default()),
             video: RefCell::new(video),
         };
-        this.storage(size).map_err(&fail)?;
+        // from here a failure drops `this`, which ends the context and the display (`fail` would end them twice)
+        this.storage(size)?;
+        this.runs()?;
         Ok(this)
+    }
+
+    /// GL14: whether the GPU runs what it is sent. EGL and GL start on a GPU that isn't up (`gpuinit` and the
+    /// monitor's `gpu cp` not done), but every submit then fails, and Mesa, out of buffers after a few, called a null
+    /// function (the engine's KERN-EXEC 3): a clear read back as its colour or SWGL.
+    fn runs(&self) -> Result<(), String> {
+        let gl = &self.gl;
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        gl.clear_color(0.0, 0.5, 1.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let px = gl.read_pixels(0, 0, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+        gl.clear_color(1.0, 1.0, 1.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let ok = px.len() >= 4
+            && px[..4]
+                .iter()
+                .zip([0u8, 128, 255, 255])
+                .all(|(&a, b)| a.abs_diff(b) <= 1);
+        if !ok {
+            return Err(format!(
+                "the GPU ran nothing (a clear read back as {:?}; gpuinit and gpu cp?)",
+                &px[..px.len().min(4)]
+            ));
+        }
+        Ok(())
     }
 
     pub fn renderer(&self) -> &str {
