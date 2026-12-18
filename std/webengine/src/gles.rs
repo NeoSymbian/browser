@@ -15,8 +15,11 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use e32::server::Message;
 
 use dpi::PhysicalSize;
 use gleam::gl::{self, Gl, GlesFns};
@@ -42,6 +45,10 @@ const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 const SYNC_FLUSH_COMMANDS_BIT: u32 = 0x1;
 const ALREADY_SIGNALED: u32 = 0x911A;
 const CONDITION_SATISFIED: u32 = 0x911C;
+const EGL_SYNC_FENCE_KHR: u32 = 0x30F9;
+const EGL_CONDITION_SATISFIED_KHR: i32 = 0x30F6;
+const EGL_SYNC_FLUSH_COMMANDS_BIT_KHR: i32 = 0x0001;
+const KERR_TIMED_OUT: i32 = -33;
 
 unsafe extern "C" {
     fn eglGetPlatformDisplay(
@@ -71,6 +78,7 @@ unsafe extern "C" {
     fn neodrm_prime_fd_from_chunk(chunk: i32) -> i32;
     /// neodrm's `close` (Mesa's calls are renamed to it)
     fn neosymbian_close(fd: i32) -> i32;
+    fn neodrm_stats(buf: *mut c_char, len: i32) -> i32;
 }
 
 /// P.I.P.S. lacks `sync()`; Mesa's ddebug hang report calls it.
@@ -97,16 +105,20 @@ struct Ext {
     fence_sync: unsafe extern "C" fn(u32, u32) -> *const c_void,
     client_wait_sync: unsafe extern "C" fn(*const c_void, u32, u64) -> u32,
     delete_sync: unsafe extern "C" fn(*const c_void),
+    /// EGL_KHR_fence_sync: a fence another thread can wait for (GL's are the context's thread's)
+    egl_create_sync: unsafe extern "C" fn(*mut c_void, u32, *const i32) -> *mut c_void,
+    egl_client_wait_sync: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, u64) -> i32,
+    egl_destroy_sync: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
     /// GL_EXT_disjoint_timer_query: the GPU time of a paint (`None` without it)
     timer: Option<Timer>,
 }
 
-struct Timer {
-    gen_queries: unsafe extern "C" fn(i32, *mut u32),
-    begin_query: unsafe extern "C" fn(u32, u32),
-    end_query: unsafe extern "C" fn(u32),
-    get_uiv: unsafe extern "C" fn(u32, u32, *mut u32),
-    get_ui64v: unsafe extern "C" fn(u32, u32, *mut u64),
+pub(crate) struct Timer {
+    pub(crate) gen_queries: unsafe extern "C" fn(i32, *mut u32),
+    pub(crate) begin_query: unsafe extern "C" fn(u32, u32),
+    pub(crate) end_query: unsafe extern "C" fn(u32),
+    pub(crate) get_uiv: unsafe extern "C" fn(u32, u32, *mut u32),
+    pub(crate) get_ui64v: unsafe extern "C" fn(u32, u32, *mut u64),
 }
 
 macro_rules! load {
@@ -144,6 +156,9 @@ impl Ext {
             fence_sync: load!("glFenceSync"),
             client_wait_sync: load!("glClientWaitSync"),
             delete_sync: load!("glDeleteSync"),
+            egl_create_sync: load!("eglCreateSyncKHR"),
+            egl_client_wait_sync: load!("eglClientWaitSyncKHR"),
+            egl_destroy_sync: load!("eglDestroySyncKHR"),
             timer,
         })
     }
@@ -163,6 +178,54 @@ void main() {
     px[p.y * geo.z + p.x] = (c.r << 16) | (c.g << 8) | c.b;
 }
 ";
+
+/// The bare-fence probe: a dispatch that does nothing, so a fence's round trip (submit, the GPU's interrupt, the wake)
+/// can be told from the work a fill waits for.
+const PROBE_SHADER: &str = "#version 310 es
+layout(local_size_x = 1) in;
+void main() {}
+";
+
+/// The process's open handles (`RThread::HandleCount`): a leak of kernel objects shows as a climb, and at
+/// `KObjectIxMaxHandles` (32768) every new mutex, semaphore or chunk fails.
+/// GL6: the painter's thread (this one) above Servo's (EPriorityMore): a fence or NEOWEB's FILL wakes it at once
+/// instead of behind a 20 ms timeslice of the layout and raster threads. Returns the priority it has now (10).
+pub(crate) fn raise_priority() -> i32 {
+    const EPRIORITY_MORE: u32 = 10;
+    let me = e32::sys::KCURRENT_THREAD_HANDLE as u32;
+    // SAFETY: Exec::ThreadSetPriority(thread handle, TThreadPriority) and Exec::ThreadPriority(thread handle) on the
+    // current thread; a relative priority needs no capability
+    unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_SET_PRIORITY }>(
+            me,
+            EPRIORITY_MORE,
+            0,
+            0,
+        );
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::THREAD_PRIORITY }>(me, 0, 0, 0) as i32
+    }
+}
+
+pub(crate) fn handles() -> i32 {
+    let (mut process, mut thread) = (0i32, 0i32);
+    // SAFETY: Exec::HandleCount(thread handle, TInt& process count, TInt& thread count) writes the two counts
+    unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::HANDLE_COUNT }>(
+            e32::sys::KCURRENT_THREAD_HANDLE as u32,
+            &mut process as *mut i32 as u32,
+            &mut thread as *mut i32 as u32,
+            0,
+        )
+    };
+    process
+}
+
+/// GL7: a FILL whose copy is on the GPU: its EGL fence (an `EGLSync`), the message, when the copy was flushed.
+struct Fill {
+    sync: usize,
+    m: Message,
+    at: Instant,
+}
 
 /// NEOWEB's buffers on the GPU page path.
 struct Page {
@@ -184,7 +247,11 @@ struct Times {
     gpu_ns: u64,
     gpu_n: u32,
     fills: u32,
-    fill: Duration,
+    /// a fill on the painter's thread: the copy's dispatch and flush (GL7: the wait is the fill thread's)
+    copy_cpu: Duration,
+    /// `painted`'s flush of WebRender's frame to the GPU (Mesa's batch flush and submit: CPU time)
+    flushes: u32,
+    flush: Duration,
     reads: u32,
     read: Duration,
     /// a paint's query: begun (until the paint ends), then ended (until its result is read); spare names
@@ -210,8 +277,15 @@ pub struct GlesRenderingContext {
     copy: u32,
     copy_src: i32,
     copy_geo: i32,
+    probe: u32,
+    /// GL7: FILLs whose copy is on the GPU, for the fill thread to complete once it is in memory
+    fills: Sender<Fill>,
+    /// fills completed by the fill thread and their time from the copy's flush to its fence
+    copy_waits: Arc<Mutex<(u32, Duration)>>,
     page: RefCell<Option<Page>>,
     times: RefCell<Times>,
+    /// GL4: inline video's pictures to RGB before each paint (`None`: its program didn't build)
+    video: RefCell<Option<crate::video::Video>>,
 }
 
 impl GlesRenderingContext {
@@ -287,7 +361,46 @@ impl GlesRenderingContext {
             .join(" ");
         println!("neowebe: gles {renderer}, {version}");
         let ext = Ext::load(&extensions).map_err(&fail)?;
-        let copy = compile_copy(&*gl).map_err(&fail)?;
+        let copy = compile_copy(&*gl, COPY_SHADER).map_err(&fail)?;
+        let probe = compile_copy(&*gl, PROBE_SHADER).map_err(&fail)?;
+        let video = crate::video::Video::new(&*gl, dpy, &extensions, proc_address)
+            .inspect_err(|e| println!("neowebe: video on the GPU off: {e}"))
+            .ok();
+        // GL7: the copy's wait off the painter's thread: it paints the next frame meanwhile (the GPU runs the copy
+        // before anything drawn after it), NEOWEB's FILL returns when the copy is in memory, as before
+        let (fills, rx) = std::sync::mpsc::channel::<Fill>();
+        let copy_waits = Arc::new(Mutex::new((0, Duration::ZERO)));
+        {
+            let (waits, display) = (copy_waits.clone(), dpy as usize);
+            let (wait, destroy) = (ext.egl_client_wait_sync, ext.egl_destroy_sync);
+            std::thread::Builder::new()
+                .name("neowebe-fill".into())
+                .stack_size(32 * 1024)
+                .spawn(move || {
+                    raise_priority();
+                    for f in rx {
+                        let (dpy, sync) = (display as *mut c_void, f.sync as *mut c_void);
+                        // SAFETY: a fence the painter's thread made on this display; EGL fences may be waited for
+                        // and destroyed on any thread
+                        let r = unsafe {
+                            let r = wait(dpy, sync, 0, 1_000_000_000);
+                            destroy(dpy, sync);
+                            r
+                        };
+                        let mut w = waits.lock().unwrap();
+                        w.0 += 1;
+                        w.1 += f.at.elapsed();
+                        drop(w);
+                        if r == EGL_CONDITION_SATISFIED_KHR {
+                            f.m.complete(0);
+                        } else {
+                            println!("neowebe: gpu page path: copy fence {r:#x}");
+                            f.m.complete(KERR_TIMED_OUT);
+                        }
+                    }
+                })
+                .map_err(|e| fail(format!("fill thread: {e}")))?;
+        }
         let this = Self {
             dpy,
             egl,
@@ -303,15 +416,51 @@ impl GlesRenderingContext {
             depth: Cell::new(0),
             rendered: Cell::new(false),
             copy,
+            probe,
+            fills,
+            copy_waits,
             page: RefCell::new(None),
             times: RefCell::new(Times::default()),
+            video: RefCell::new(video),
         };
-        this.storage(size).map_err(&fail)?;
+        // from here a failure drops `this`, which ends the context and the display (`fail` would end them twice)
+        this.storage(size)?;
+        this.runs()?;
         Ok(this)
+    }
+
+    /// GL14: whether the GPU runs what it is sent. EGL and GL start on a GPU that isn't up (`gpuinit` and the
+    /// monitor's `gpu cp` not done), but every submit then fails, and Mesa, out of buffers after a few, called a null
+    /// function (the engine's KERN-EXEC 3): a clear read back as its colour or SWGL.
+    fn runs(&self) -> Result<(), String> {
+        let gl = &self.gl;
+        gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
+        gl.clear_color(0.0, 0.5, 1.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let px = gl.read_pixels(0, 0, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE);
+        gl.clear_color(1.0, 1.0, 1.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let ok = px.len() >= 4
+            && px[..4]
+                .iter()
+                .zip([0u8, 128, 255, 255])
+                .all(|(&a, b)| a.abs_diff(b) <= 1);
+        if !ok {
+            return Err(format!(
+                "the GPU ran nothing (a clear read back as {:?}; gpuinit and gpu cp?)",
+                &px[..px.len().min(4)]
+            ));
+        }
+        Ok(())
     }
 
     pub fn renderer(&self) -> &str {
         &self.renderer
+    }
+
+    /// GL4: inline video goes through the GPU (`Some`), importing Venus's buffers (`Some("")`) or uploading (why not).
+    pub fn video(&self) -> Option<&'static str> {
+        self.video.borrow().as_ref().map(|v| v.why_not())
     }
 
     /// The FBO's storage for `size`: an RGBA8 texture (the copy samples it) and a depth-stencil renderbuffer.
@@ -436,17 +585,17 @@ impl GlesRenderingContext {
             .is_some_and(|p| p.bufs.iter().all(Option::is_some))
     }
 
-    /// GL3's `func::FILL`: the newest frame into buffer `index`'s page rows, in memory when this returns.
-    pub fn fill(&self, index: usize) -> Result<(), String> {
+    /// GL3's `func::FILL`: the newest frame into buffer `index`'s page rows. GL7: the copy is dispatched and flushed
+    /// here; `m` completes on the fill thread once the copy is in memory.
+    pub fn fill(&self, index: usize, m: Message) -> Result<(), (String, Message)> {
         let t = Instant::now();
         let page = self.page.borrow();
-        let p = page.as_ref().ok_or("no buffers")?;
-        let (buf, _) = p
-            .bufs
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or("no such buffer")?;
+        let Some(p) = page.as_ref() else {
+            return Err(("no buffers".into(), m));
+        };
+        let Some((buf, _)) = p.bufs.get(index).copied().flatten() else {
+            return Err(("no such buffer".into(), m));
+        };
         let size = self.size.get();
         let w = (size.width as usize).min(p.width);
         let rows = p.rows.min((size.height as usize).saturating_sub(p.skip));
@@ -464,8 +613,9 @@ impl GlesRenderingContext {
             p.width as i32,
             size.height as i32 - 1 - p.skip as i32,
         );
-        // SAFETY: GLES 3.1 calls on the buffer imported for `index`; the range lies inside its storage
-        let done = unsafe {
+        // SAFETY: GLES 3.1 calls on the buffer imported for `index`; the range lies inside its storage. The EGL fence
+        // flushes the copy to the GPU (it is made in this thread's current context)
+        let sync = unsafe {
             (self.ext.bind_buffer_range)(
                 SHADER_STORAGE_BUFFER,
                 0,
@@ -477,21 +627,34 @@ impl GlesRenderingContext {
                 (self.ext.dispatch_compute)(w.div_ceil(64) as u32, rows as u32, 1);
             }
             (self.ext.memory_barrier)(ALL_BARRIER_BITS);
-            let sync = (self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0);
-            // the display reads the buffer once NEOWEB presents it: the copy must be in memory by then
-            let r = (self.ext.client_wait_sync)(sync, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
-            (self.ext.delete_sync)(sync);
+            let none = [EGL_NONE];
+            let sync = (self.ext.egl_create_sync)(self.dpy, EGL_SYNC_FENCE_KHR, none.as_ptr());
             (self.ext.bind_buffer_range)(SHADER_STORAGE_BUFFER, 0, 0, 0, 0);
-            r
+            sync
         };
         gl.bind_texture(gl::TEXTURE_2D, 0);
         gl.use_program(0);
         let mut times = self.times.borrow_mut();
         times.fills += 1;
-        times.fill += t.elapsed();
-        if done != ALREADY_SIGNALED && done != CONDITION_SATISFIED {
-            return Err(format!("copy fence: {done:#x}"));
+        times.copy_cpu += t.elapsed();
+        if sync.is_null() {
+            return Err(("copy fence: eglCreateSyncKHR failed".into(), m));
         }
+        // GL18: the fence flushed here, on the context's thread (a 0 timeout returns at once): unflushed, the fill
+        // thread's wait flushed it from there (freedreno's fence_flush with no context: its batch and the deferred
+        // submits), and the batch's last reference could go there too, freeing a submit Main still used (Mesa's
+        // hash_table_search on a freed table, at an address-bar tap while video played)
+        // SAFETY: the fence made above, on this display, with this thread's context current
+        unsafe {
+            (self.ext.egl_client_wait_sync)(self.dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 0)
+        };
+        let at = Instant::now();
+        // the fill thread lives as long as this: a send fails only with it gone, and then m completes as it drops
+        let _ = self.fills.send(Fill {
+            sync: sync as usize,
+            m,
+            at,
+        });
         Ok(())
     }
 
@@ -509,15 +672,32 @@ impl GlesRenderingContext {
         } else {
             "-".into()
         };
+        let waits = std::mem::take(&mut *self.copy_waits.lock().unwrap());
+        let probe = self.probe().map_or("-".into(), |d| {
+            format!("{:.2}", d.as_micros() as f64 / 1000.0)
+        });
         println!(
-            "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, fill {} avg {:.1} ms, read {} avg {:.1} ms",
+            "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, flush avg {:.1} ms; fill {} cpu avg {:.1} ms, \
+             copy {} in memory after avg {:.1} ms; probe {probe} ms; read {} avg {:.1} ms; handles {}",
             t.paints,
             span.as_millis(),
             t.paints as f64 / span.as_secs_f64(),
+            avg(t.flush, t.flushes),
             t.fills,
-            avg(t.fill, t.fills),
+            avg(t.copy_cpu, t.fills),
+            waits.0,
+            avg(waits.1, waits.0),
             t.reads,
             avg(t.read, t.reads),
+            handles(),
+        );
+        // GL7: where the painter's thread meets the kernel (calls/total us per NeoGpu control since the last line)
+        let mut drm = [0u8; 200];
+        // SAFETY: neodrm writes at most `len` bytes, NUL included, and returns the text's length
+        let n = unsafe { neodrm_stats(drm.as_mut_ptr().cast(), drm.len() as i32) };
+        println!(
+            "neowebe: drm{}",
+            String::from_utf8_lossy(&drm[..n.clamp(0, drm.len() as i32 - 1) as usize])
         );
         let (open, pending, free) = (t.open.take(), t.pending.take(), std::mem::take(&mut t.free));
         *t = Times {
@@ -526,6 +706,22 @@ impl GlesRenderingContext {
             free,
             ..Times::default()
         };
+    }
+
+    /// A bare fence's round trip: an empty dispatch, flushed and waited for (`None`: the fence failed).
+    fn probe(&self) -> Option<Duration> {
+        let t = Instant::now();
+        self.gl.use_program(self.probe);
+        // SAFETY: GLES 3.1 calls; the fence is deleted here
+        let r = unsafe {
+            (self.ext.dispatch_compute)(1, 1, 1);
+            let sync = (self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0);
+            let r = (self.ext.client_wait_sync)(sync, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+            (self.ext.delete_sync)(sync);
+            r
+        };
+        self.gl.use_program(0);
+        (r == ALREADY_SIGNALED || r == CONDITION_SATISFIED).then(|| t.elapsed())
     }
 
     /// The last paint's GPU time, if its query has a result; the query goes back to the free list.
@@ -548,10 +744,10 @@ impl GlesRenderingContext {
     }
 }
 
-/// The copy program, or why it didn't build.
-fn compile_copy(gl: &dyn Gl) -> Result<u32, String> {
+/// A compute program (the copy, the probe), or why it didn't build.
+fn compile_copy(gl: &dyn Gl, source: &str) -> Result<u32, String> {
     let shader = gl.create_shader(COMPUTE_SHADER);
-    gl.shader_source(shader, &[COPY_SHADER.as_bytes()]);
+    gl.shader_source(shader, &[source.as_bytes()]);
     gl.compile_shader(shader);
     let mut ok = [0];
     // SAFETY: one integer into a one-element slice
@@ -632,6 +828,11 @@ impl PageContext for GlesRenderingContext {
             unsafe { (timer.end_query)(TIME_ELAPSED) };
             t.pending = Some(q);
         }
+        // the frame to the GPU now, not when NEOWEB asks for its FILL: surfaceless EGL has no SwapBuffers to flush it
+        let t0 = Instant::now();
+        self.gl.flush();
+        t.flushes += 1;
+        t.flush += t0.elapsed();
     }
 
     fn gpu(&self) -> Option<&GlesRenderingContext> {
@@ -641,6 +842,10 @@ impl PageContext for GlesRenderingContext {
 
 impl RenderingContext for GlesRenderingContext {
     fn prepare_for_rendering(&self) {
+        // GL4: the players' newer pictures into their textures, before WebRender's frame samples them
+        if let Some(v) = self.video.borrow_mut().as_mut() {
+            v.convert(&*self.gl, self.ext.timer.as_ref());
+        }
         self.gl.bind_framebuffer(gl::FRAMEBUFFER, self.fbo);
         self.rendered.set(true);
         let mut t = self.times.borrow_mut();

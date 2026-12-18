@@ -138,6 +138,8 @@ struct Model {
     /// the display scans out), not the surface's; the engine has no such path (it draws with SWGL)
     page_gl: bool,
     gl_refused: bool,
+    /// GL8: the last logged reason the GPU page path isn't wanted (`None`: wanted)
+    page_why: Option<&'static str>,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
     keyboard: (bool, i32, i32),
     /// the keyboard the focused page field wants (a neoui KEYBOARD mode, 0 = none; WB5a)
@@ -1314,23 +1316,27 @@ impl Model {
         }
     }
 
-    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it.
-    /// GL3: `gl`, the GPU page path may still come: it needs no first frame (the engine paints that into the buffers).
-    fn page_direct(&self, ui: &BrowserApp, gl: bool) -> bool {
+    /// WB9b: the page may go straight into the surface: it shows, and nothing of NEOWEB's lies over it (`None`), or
+    /// why not. GL3: `gl`, the GPU page path may still come: it needs no first frame (the engine paints that into the
+    /// buffers).
+    fn page_block(&self, ui: &BrowserApp, gl: bool) -> Option<&'static str> {
         let st = ui.global::<BrowserState>();
-        !self.page_refused
-            && self.showing_web
-            && st.get_page() == 4
-            && (self.frame.is_some() || gl)
-            && !self.live.fullscreen
-            && !self.surface
-            && !self.editing
-            && !self.finding
-            && self.selection.is_empty()
-            && !ui.get_sheet_open()
-            && !st.get_tabs_open()
-            && st.get_library() == 0
-            && ui.global::<Kit>().get_layers() == 0
+        let blocks = [
+            (self.page_refused, "the engine refused the surface rows"),
+            (!self.showing_web, "no web page shown"),
+            (st.get_page() != 4, "another screen"),
+            (self.frame.is_none() && !gl, "no first frame yet"),
+            (self.live.fullscreen, "full-screen video"),
+            (self.surface, "the video path has the surface"),
+            (self.editing, "editing"),
+            (self.finding, "find in page"),
+            (!self.selection.is_empty(), "a selection"),
+            (ui.get_sheet_open(), "a sheet"),
+            (st.get_tabs_open(), "open tabs"),
+            (st.get_library() != 0, "the library"),
+            (ui.global::<Kit>().get_layers() != 0, "a layer"),
+        ];
+        blocks.into_iter().find(|b| b.0).map(|b| b.1)
     }
 
     /// Put the model into the UI.
@@ -1826,11 +1832,18 @@ fn run() -> Result<(), i32> {
                             }
                         }
                         // ui.md: a hidden page pauses its media
-                        AppEvent::Visible(false) if m.playing() => m.out.push(Command::MediaOp {
-                            op: MediaOp::Pause,
-                            value: 0,
-                        }),
+                        AppEvent::Visible(false) => {
+                            if m.playing() {
+                                m.out.push(Command::MediaOp {
+                                    op: MediaOp::Pause,
+                                    value: 0,
+                                });
+                            }
+                            // GL13: hidden, the engine stops painting (an engine before 1.13 refuses: no matter)
+                            let _ = connection.send(Command::Visible(false));
+                        }
                         AppEvent::Visible(true) => {
+                            let _ = connection.send(Command::Visible(true));
                             if !core::mem::replace(&mut m.owner.jobs.shown, true)
                                 && matches!(connection, Connection::Offline)
                             {
@@ -2079,18 +2092,42 @@ fn run() -> Result<(), i32> {
             // GL3: an engine on the GPU gets the rows before its first frame, which otherwise comes through a read-back
             // (300 ms a frame on the Pixel); an engine on SWGL refuses them and the surface path waits for a frame
             let gl = !m.gl_refused && app.buffer_handles().is_some();
-            let want = (online && m.page_direct(&ui, gl)).then_some(rows);
+            let block = if online {
+                m.page_block(&ui, gl)
+            } else {
+                Some("no engine")
+            };
+            let want = block.is_none().then_some(rows);
+            // GL8: why the engine's frames come by read-back (its "0 direct"), on the debug log at each change
+            let why = block.or(match (gl, m.gl_refused) {
+                (true, _) => None,
+                (false, true) => Some("the engine refused the GPU buffers"),
+                (false, false) => Some("the shell gives one surface, not 1.26 buffers"),
+            });
+            if why != m.page_why {
+                m.page_why = why;
+                dprintln!("neoweb: gpu page path: {}", why.unwrap_or("wanted"));
+            }
             // GL3: the rows went with the engine (crash, restart): the buffers' rows are neoapp's again
             if m.page_gl && m.page_rows.is_none() {
                 app.set_foreign(None);
                 m.page_gl = false;
             }
             if m.page_gl && m.page_rows != want {
-                // shortcut: the engine's last frame stays Slint's picture until its next one comes through FRAMES (it
-                // sends one at once), a stale page for a frame or two; keep the foreign rows until that frame if it shows
-                app.set_foreign(None);
-                let _ = connection.buffers(None);
-                (m.page_rows, m.page_gl) = (None, false);
+                app.set_foreign(None); // the rows that become Slint's are drawn whole again
+                // GL15: the new rows (the toolbar came or went, in one step) straight into the engine's GPU buffers
+                // (BUFFERS from index 0 imports them again): no Buffers off, so no read-back frame (glReadPixels out
+                // of a write-combined buffer, ~400 ms on the Pixel). Anything else goes the old way.
+                let now_rows = want
+                    .zip(app.buffer_handles())
+                    .zip(connection.session())
+                    .filter(|((r, h), s)| gl_page(&app, &connection, h, s.clone(), *r).is_ok());
+                if let Some(((r, _), _)) = now_rows {
+                    m.page_rows = Some(r);
+                } else {
+                    let _ = connection.buffers(None);
+                    (m.page_rows, m.page_gl) = (None, false);
+                }
             }
             if m.page_rows.is_some() && m.page_rows != want {
                 let _ = connection.surface(None);

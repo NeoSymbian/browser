@@ -70,6 +70,10 @@
 //!   before it presents one of its buffers it asks for the newest page with [`func::FILL`] (the GPU copies it into the
 //!   buffer's rows; the call returns once it is in memory). The display scans the buffer out with no copy.
 //!
+//! - **Visibility (1.13, GL13):** [`Command::Visible`] tells the engine whether NEOWEB is on screen. Hidden, the
+//!   engine paints nothing and its pages stop animating (they had painted 17 fps behind Files' video); shown again,
+//!   it paints the page at once. An engine before 1.13 refuses the command, and NEOWEB ignores that.
+//!
 //! Every message is a tag byte and little-endian fields; strings are a `u32` length and UTF-8; lists a `u32` count.
 
 #![no_std]
@@ -82,7 +86,7 @@ use alloc::vec::Vec;
 /// The engine's server name.
 pub const SERVER_NAME: &str = "NeoWebEngine";
 /// The protocol version (major, minor, build), checked at connect.
-pub const VERSION: (u8, u8, u16) = (1, 12, 0);
+pub const VERSION: (u8, u8, u16) = (1, 13, 0);
 /// Tab ids from here up are the engine's (a page's new window); below, NEOWEB's.
 pub const ENGINE_TABS: u32 = 0x8000_0000;
 /// Room for one NEXT_EVENT part (1.8: an event longer than that goes in parts).
@@ -286,6 +290,8 @@ pub enum Command {
     Go(i32),
     /// The shown page's reading view on, or off again (1.11).
     Reader,
+    /// NEOWEB on screen or not (1.13).
+    Visible(bool),
 }
 
 /// What [`Command::MediaOp`] does.
@@ -740,6 +746,7 @@ impl Command {
             Command::HistoryList => w.u8(33),
             Command::Go(n) => w.u8(34).i32(*n),
             Command::Reader => w.u8(35),
+            Command::Visible(on) => w.u8(36).u8(*on as u8),
         }
         .0
     }
@@ -854,6 +861,7 @@ impl Command {
             33 => Command::HistoryList,
             34 => Command::Go(r.i32()?),
             35 => Command::Reader,
+            36 => Command::Visible(r.bool()?),
             24 => Command::DownloadOp {
                 id: r.u32()?,
                 op: match r.u8()? {
@@ -1408,6 +1416,7 @@ mod tests {
             Command::HistoryList,
             Command::Go(-3),
             Command::Reader,
+            Command::Visible(false),
             Command::MediaOp {
                 op: MediaOp::ExitFullscreen,
                 value: 0,

@@ -149,6 +149,9 @@ impl Engine {
         }
         if turn < 0 && w > 0 && rows > 0 {
             if !self.composites.load(Ordering::Relaxed) {
+                println!(
+                    "neowebe: page surface refused: the frames are on the GPU, read back until NEOWEB hands its buffers"
+                );
                 return KERR_NOT_SUPPORTED;
             }
             media_neo::surface::set(None);
@@ -383,6 +386,8 @@ impl Controls {
 }
 
 /// The start of the console line helper.js writes for a download link.
+/// GL6: a test's start page: the first page NEOWEB opens after the engine starts goes to the address in this file.
+const START_URL: &str = "C:/neowebe.url";
 const DOWNLOAD_MARK: &str = "neoweb:download ";
 /// helper.js's line for an editing host: ` 1` tapped (it wants the keyboard), ` 0` left (WB9c).
 const EDIT_MARK: &str = "neoweb:edit ";
@@ -884,18 +889,50 @@ struct Stats {
     frames: u32,
     /// of them composited into NEOWEB's surface (WB9b)
     direct: u32,
+    /// of them read back from the GPU into a frame buffer (GL8: no page path from NEOWEB)
+    read: u32,
+    /// GL13: of those, the one each gap between NEOWEB's buffers lets through (the rows resized)
+    read_gap: u32,
     paint: Duration,
     copy: Duration,
+    /// GL9: the main thread's waits: for NEOWEB (a GPU page frame not filled yet), for Servo (no new frame), other
+    idle: [Duration; 3],
+    /// GL9: GPU page frames filled, and their time from posted to NEOWEB's FILL
+    filled: u32,
+    fill_after: Duration,
     since: Option<std::time::Instant>,
     /// the last direct frame: its dirty rectangle and a sample of the rows (NEOWEB logs the same sample of its own)
     last: Option<(Rect, u32)>,
 }
 
+/// GL9: what the main thread waited for ([`Stats::idle`]).
+#[derive(Clone, Copy)]
+enum Idle {
+    Neoweb,
+    Servo,
+    Other,
+}
+
+/// GL9: the longest a GPU page frame NEOWEB doesn't fill holds the next paint back.
+const GL_UNFILLED: Duration = Duration::from_millis(100);
+
+/// GL13: the longest the page waits for NEOWEB's buffers again after its GPU page path ended (the toolbar showing or
+/// hiding resizes the rows: NEOWEB gives the new rows' buffers once they held still, its SETTLE_MS later). One frame
+/// is read back for NEOWEB to show meanwhile; more cost this thread 100-160 ms each on the Pixel (3-7 per fling).
+const GL_REGAP: Duration = Duration::from_millis(1000);
+
 impl Stats {
+    fn idle(&mut self, d: Duration, why: Idle) {
+        if self.since.is_some() {
+            self.idle[why as usize] += d;
+        }
+    }
+
     fn add(&mut self, paint: Duration, copy: Duration, direct: bool) {
         self.since.get_or_insert_with(std::time::Instant::now);
         self.frames += 1;
         self.direct += u32::from(direct);
+        self.read += u32::from(!copy.is_zero());
         self.paint += paint;
         self.copy += copy;
     }
@@ -906,12 +943,29 @@ impl Stats {
         {
             let n = self.frames.max(1);
             println!(
-                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct",
+                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct{}",
                 self.frames,
                 t.elapsed().as_millis(),
                 self.paint.as_millis() / n as u128,
                 self.copy.as_millis() / n as u128,
-                self.direct
+                self.direct,
+                if self.read > 0 {
+                    format!(
+                        ", {} read back ({} between buffers): NEOWEB gave no page path (its \"neoweb: gpu page path\" line says why)",
+                        self.read, self.read_gap
+                    )
+                } else {
+                    String::new()
+                }
+            );
+            let ms = |d: Duration| d.as_millis();
+            println!(
+                "neowebe: main thread idle {} ms for NEOWEB, {} ms for Servo, {} ms other; {} filled, posted to FILL avg {:.1} ms",
+                ms(self.idle[Idle::Neoweb as usize]),
+                ms(self.idle[Idle::Servo as usize]),
+                ms(self.idle[Idle::Other as usize]),
+                self.filled,
+                self.fill_after.as_secs_f64() * 1000.0 / self.filled.max(1) as f64
             );
             if let Some((d, sum)) = self.last {
                 println!(
@@ -1055,6 +1109,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             .name("neoweb-ipc".into())
             .stack_size(64 * 1024)
             .spawn(move || {
+                // GL12: each NEOWEB request (FILL, FrameShown, the next event) wakes this thread; at Servo's priority
+                // it waited for a 20 ms timeslice of Servo's busy threads to end (EKA2 round-robin), now it is the
+                // painter's
+                #[cfg(gles)]
+                crate::gles::raise_priority();
                 let server = match Server::create(neoweb_proto::SERVER_NAME) {
                     Ok(s) => s,
                     Err(e) => {
@@ -1119,6 +1178,12 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     // WB9b: the surface rows the last frame went into (a change paints a whole frame there)
     let mut last_page: Option<PageSurface> = None;
     let mut stats = Stats::default();
+    // GL9: the GPU page frame posted and not yet filled by NEOWEB, and when it was posted
+    let mut gl_posted: Option<std::time::Instant> = None;
+    // GL13: the GPU page path ended this long ago, and whether a frame was read back since
+    let mut gl_gap: Option<(std::time::Instant, bool)> = None;
+    // GL13: NEOWEB on screen (1.13): hidden, nothing is painted
+    let mut visible = true;
     // Debug aid: with the file C:/neowebe.check present, the whole heap is checked after every step (a corrupt
     // heap panics there, just after the line naming the step) and every 500 ms when idle.
     let check_heap = std::path::Path::new("C:/neowebe.check").exists();
@@ -1166,6 +1231,11 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             delegate.post(tab, e);
         }
     };
+    // a test's page without typing it (monitor taps mangle addresses): the first page opened goes there instead
+    let mut start = std::fs::read_to_string(START_URL)
+        .ok()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
     println!("neowebe: serving");
     loop {
         let cmds: Vec<Command> = {
@@ -1185,12 +1255,28 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             let ops: Vec<_> = s.gl_ops.drain(..).collect();
             drop(s);
+            let was_gl = gl_page;
             for (m, op) in ops {
-                let r = gl_op(&*ctx, op, &mut gl_page, &mut pending);
-                m.complete(r);
+                if gl_op(&*ctx, m, op, &mut gl_page, &mut pending)
+                    && let Some(at) = gl_posted.take()
+                {
+                    stats.fill_after += at.elapsed();
+                    stats.filled += 1;
+                }
+            }
+            if !gl_page {
+                gl_posted = None;
+            }
+            if was_gl && !gl_page {
+                gl_gap = Some((std::time::Instant::now(), false));
+            } else if gl_page {
+                gl_gap = None;
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
+        // GL16: gl14 read the FBO here, as the buffers went and before the Resize; on the Pixel Main then died in
+        // Mesa's hash_table_search on a freed table (address-bar tap while inline video played). The read is the
+        // paint's again, as in gl13; GL15's NEOWEB keeps the GPU path through toolbar changes, so it is rare.
         for cmd in cmds {
             let name = format!("{cmd:?}");
             // never slice inside a character (a command can carry any text)
@@ -1199,6 +1285,14 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 &name[..name.floor_char_boundary(80)]
             ));
             let shown = delegate.tabs.borrow().shown;
+            let cmd = match cmd {
+                Command::Open { tab, url } if start.is_some() => {
+                    let to = start.take().unwrap();
+                    println!("neowebe: {url} -> {to} ({START_URL})");
+                    Command::Open { tab, url: to }
+                }
+                c => c,
+            };
             match cmd {
                 // 1.1's single page: tab 0 (a 1.2 NEOWEB opens tabs)
                 Command::Load(u) | Command::Open { url: u, .. } if url::Url::parse(&u).is_err() => {
@@ -1308,6 +1402,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 | Command::Choose { .. }
                 | Command::Files { .. }
                 | Command::Clipboard { .. }) => answer(&delegate, c),
+                // GL13: Servo's hidden webviews tick no animations (Wikipedia's asked 17 scenes a second behind Files)
+                Command::Visible(v) => {
+                    println!("neowebe: {}", if v { "shown" } else { "hidden: no paints" });
+                    visible = v;
+                    for t in &delegate.tabs.borrow().list {
+                        if v { t.view.show() } else { t.view.hide() }
+                    }
+                    pending |= v;
+                }
                 cmd => {
                     let tabs = delegate.tabs.borrow();
                     let Some(view) = tabs.shown_view().cloned() else {
@@ -1454,12 +1557,18 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }));
         }
         let free = match into {
-            // GL3's frames are in the GPU buffer, paced like the surface's
-            _ if gl_page => buffers.surface.is_none().then_some(0),
+            // GL3's frames are in the GPU buffer. GL9: paced by NEOWEB's FILL, not its FrameShown: that comes before
+            // its FILL, which then waited behind the next paint while NEOWEB, blocked in it, took no frame (16 fps);
+            // a frame NEOWEB doesn't fill (the rows covered) holds the next one back GL_UNFILLED at most
+            _ if gl_page => gl_posted
+                .is_none_or(|at| at.elapsed() >= GL_UNFILLED)
+                .then_some(0),
             Some(_) => buffers.surface.is_none().then_some(0),
+            None if gl_gap.is_some_and(|(at, read)| read && at.elapsed() < GL_REGAP) => None,
             None => buffers.free(),
         };
         if pending
+            && visible
             && !direct
             && let Some(webview) = &view
             && let Some(i) = free
@@ -1479,6 +1588,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                     stats.add(t1 - t0, Duration::ZERO, true);
                     buffers.seq = buffers.seq.wrapping_add(1);
                     buffers.surface = Some(buffers.seq);
+                    gl_posted = Some(std::time::Instant::now());
                     delegate.post(
                         delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
                         Event::Frame {
@@ -1498,7 +1608,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 drop(page_rows);
                 stats.report();
                 gl_report(&*ctx);
+                let t = std::time::Instant::now();
                 waker.wait(Duration::from_millis(20));
+                stats.idle(t.elapsed(), Idle::Neoweb);
                 continue;
             }
             // what was composited into the rows goes to NEOWEB; nothing composited or nothing changed: no frame
@@ -1551,23 +1663,16 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 && let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H)
             {
                 stats.add(t1 - t0, t1.elapsed(), false);
+                if let Some((_, read)) = &mut gl_gap {
+                    stats.read_gap += u32::from(!*read);
+                    *read = true;
+                }
                 check(&"after copy");
                 buffers.seq = buffers.seq.wrapping_add(1);
                 buffers.held[i] = Some(buffers.seq);
                 delegate.post(
                     delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
-                    Event::Frame {
-                        seq: buffers.seq,
-                        buffer: i as u8,
-                        width: w,
-                        height: h,
-                        dirty: Rect {
-                            x: 0,
-                            y: 0,
-                            w: w as i32,
-                            h: h as i32,
-                        },
-                    },
+                    copied(buffers.seq, i, w, h),
                 );
             }
         }
@@ -1589,7 +1694,17 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         drop(page_rows);
         stats.report();
         gl_report(&*ctx);
+        // GL9: what the main thread waits for when it doesn't paint
+        let why = if gl_page && gl_posted.is_some() {
+            Idle::Neoweb
+        } else if !pending {
+            Idle::Servo
+        } else {
+            Idle::Other
+        };
+        let t = std::time::Instant::now();
         waker.wait(Duration::from_millis(20));
+        stats.idle(t.elapsed(), why);
     }
     println!("neowebe: last client gone, exiting");
     // Shut Servo down before the process ends, so its storage threads close the SQLite files. The WebViews hold Servo
@@ -1613,10 +1728,34 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
 }
 
 /// GL3: one GPU page path call on the main thread; its answer to NEOWEB.
-fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &mut bool) -> i32 {
+/// A GL3 op, its message completed (GL7: a FILL's once the copy is in memory, on the fill thread). GL9: true for a
+/// FILL whose copy is on its way.
+/// A whole frame NEOWEB reads from frame buffer `i`.
+fn copied(seq: u32, i: usize, w: u32, h: u32) -> Event {
+    Event::Frame {
+        seq,
+        buffer: i as u8,
+        width: w,
+        height: h,
+        dirty: Rect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        },
+    }
+}
+
+fn gl_op(
+    ctx: &dyn crate::swgl::PageContext,
+    m: Message,
+    op: GlOp,
+    on: &mut bool,
+    pending: &mut bool,
+) -> bool {
     #[cfg(gles)]
     if let Some(g) = ctx.gpu() {
-        let r = match op {
+        let (r, m) = match op {
             GlOp::Import {
                 index,
                 count,
@@ -1634,7 +1773,7 @@ fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &
                     *on = true;
                     *pending = true; // a frame for the buffers at once
                 }
-                r
+                (r, m)
             }
             GlOp::End => {
                 g.end();
@@ -1642,22 +1781,27 @@ fn gl_op(ctx: &dyn crate::swgl::PageContext, op: GlOp, on: &mut bool, pending: &
                     println!("neowebe: gpu page path off");
                     *pending = true; // the page goes back to frames
                 }
-                Ok(())
+                (Ok(()), m)
             }
-            GlOp::Fill(i) => g.fill(i),
+            GlOp::Fill(i) => match g.fill(i, m) {
+                Ok(()) => return true,
+                Err((e, m)) => (Err(e), m),
+            },
         };
-        return match r {
-            Ok(()) => 0,
+        match r {
+            Ok(()) => m.complete(0),
             Err(e) => {
                 println!("neowebe: gpu page path: {e}");
                 *on = false;
                 g.end();
-                KERR_NOT_SUPPORTED
+                m.complete(KERR_NOT_SUPPORTED);
             }
-        };
+        }
+        return false;
     }
     let _ = (ctx, op, on, pending);
-    KERR_NOT_SUPPORTED
+    m.complete(KERR_NOT_SUPPORTED);
+    false
 }
 
 /// GL3's timing line (paint GPU time, fills, reads), every 2 s.

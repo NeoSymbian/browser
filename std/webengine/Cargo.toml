@@ -19,6 +19,9 @@ cxxrt = { path = "../cxxrt" }
 servo = { path = "../../../../fork/servo/components/servo", default-features = false, features = ["bundled_freetype", "subtlecrypto", "media-embedder"] }
 # the media backend (WB7a): <video>, <audio>, MSE and WebAudio; media-embedder leaves it to us
 media-neo = { path = "../media-neo" }
+# GL4: the painter's handler for media images (inline video's textures), from the fork's media thread crate
+media-thread = { package = "servo-media-thread", path = "../../../../fork/servo/components/media/media-thread" }
+paint_api = { package = "servo-paint-api", path = "../../../../fork/servo/components/shared/paint" }
 # Servo's built-in pages without registering them: src/resources.rs serves our error pages and hands it the rest (UI5)
 servo-default-resources = { path = "../../../../fork/servo/components/default-resources", default-features = false }
 # one process, no IPC sockets: ipc-channel's in-process channels (features unify across the graph)

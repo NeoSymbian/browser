@@ -11,6 +11,7 @@ mod cache;
 pub mod clock;
 mod feed;
 mod frame;
+pub mod gpu;
 mod h264;
 mod mse;
 mod platform;
