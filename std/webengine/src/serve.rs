@@ -1274,27 +1274,9 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             }
             shared.lock().unwrap().cmds.drain(..).collect()
         };
-        // GL14: NEOWEB's buffers gone (its toolbar comes or goes), the page it showed into a frame buffer as it is in
-        // the FBO, now, before the Resize that follows remakes the FBO: no paint at the new size (its whole raster
-        // made the read 360-480 ms), and none until the new buffers come (GL_REGAP)
-        if let Some((_, read @ false)) = &mut gl_gap
-            && let Some(i) = buffers.free()
-        {
-            let t = std::time::Instant::now();
-            // SAFETY: buffer i is inside the chunk (FrameHeader::layout), MAX_H rows of `stride` bytes, not held
-            let dst = unsafe { chunk.base().add(header.offsets[i] as usize) };
-            if let Some((w, h)) = ctx.copy_frame(dst, header.stride as usize, MAX_W, MAX_H) {
-                stats.add(Duration::ZERO, t.elapsed(), false);
-                stats.read_gap += 1;
-                *read = true;
-                buffers.seq = buffers.seq.wrapping_add(1);
-                buffers.held[i] = Some(buffers.seq);
-                delegate.post(
-                    delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
-                    copied(buffers.seq, i, w, h),
-                );
-            }
-        }
+        // GL16: gl14 read the FBO here, as the buffers went and before the Resize; on the Pixel Main then died in
+        // Mesa's hash_table_search on a freed table (address-bar tap while inline video played). The read is the
+        // paint's again, as in gl13; GL15's NEOWEB keeps the GPU path through toolbar changes, so it is rare.
         for cmd in cmds {
             let name = format!("{cmd:?}");
             // never slice inside a character (a command can carry any text)
