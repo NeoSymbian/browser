@@ -1838,6 +1838,7 @@ fn heap(line: bool) -> Option<(u32, u32)> {
             mb(committed),
             mb(max)
         );
+        println!("neowebe: {}", crate::neodiag::line());
     }
     (used as u64 >= mark).then(|| (mb(used), mb(max)))
 }
