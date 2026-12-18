@@ -125,6 +125,10 @@ impl Venus {
         let stride = (t.width as usize).div_ceil(128) * 128;
         if !shared {
             log::warn!("media: VENUSD 1.0: pictures by copy");
+        } else if gpu::on() && !gpu::imports() {
+            log::warn!(
+                "media: VENUSD 1.1, but the engine can't import its buffers: pictures by copy"
+            );
         }
         Ok(Venus {
             s,

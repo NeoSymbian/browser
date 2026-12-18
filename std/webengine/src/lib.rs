@@ -347,17 +347,14 @@ fn rendering_context(size: PhysicalSize<u32>) -> Rc<dyn swgl::PageContext> {
                     t.elapsed().as_millis()
                 );
                 // GL4: inline video on the GPU, its frames through the painter's handler for media images
-                if let Some(imports) = c.video() {
+                if let Some(why_not) = c.video() {
                     media_thread::set_embedder_media_handler(video::images);
-                    media_neo::gpu::install(media_thread::embedder_media_id, imports);
-                    println!(
-                        "neowebe: video on the GPU ({})",
-                        if imports {
-                            "Venus's buffers imported"
-                        } else {
-                            "pictures uploaded"
-                        }
-                    );
+                    media_neo::gpu::install(media_thread::embedder_media_id, why_not.is_empty());
+                    if why_not.is_empty() {
+                        println!("neowebe: video on the GPU (Venus's buffers imported)");
+                    } else {
+                        println!("neowebe: video on the GPU (pictures uploaded: {why_not})");
+                    }
                 }
                 return Rc::new(c);
             }

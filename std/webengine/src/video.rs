@@ -143,8 +143,9 @@ struct Stats {
 
 pub struct Video {
     dpy: *mut c_void,
-    /// EGL dma-buf import (else Venus's pictures come copied)
+    /// EGL dma-buf import (else Venus's pictures come copied, for the reason in `why`)
     egl: Option<(CreateImage, DestroyImage, TargetTexture)>,
+    why: &'static str,
     program: u32,
     crop: i32,
     sizes: i32,
@@ -181,10 +182,16 @@ impl Video {
             "glEGLImageTargetTexture2DOES",
         ]
         .map(proc_address);
-        let egl = (egl_extensions.contains("EGL_EXT_image_dma_buf_import")
-            && gl_extensions.contains("GL_OES_EGL_image")
-            && fns.iter().all(|p| !p.is_null()))
-        .then(|| {
+        let why = if !egl_extensions.contains("EGL_EXT_image_dma_buf_import") {
+            "EGL has no EGL_EXT_image_dma_buf_import"
+        } else if !gl_extensions.contains("GL_OES_EGL_image") {
+            "GLES has no GL_OES_EGL_image"
+        } else if fns.iter().any(|p| p.is_null()) {
+            "no EGL image entry points"
+        } else {
+            ""
+        };
+        let egl = why.is_empty().then(|| {
             // SAFETY: Mesa's entry points of those names, whose C signatures the types declare
             unsafe {
                 (
@@ -218,6 +225,7 @@ impl Video {
         Ok(Video {
             dpy,
             egl,
+            why,
             crop: gl.get_uniform_location(program, "crop"),
             sizes: gl.get_uniform_location(program, "sizes"),
             nv12: gl.get_uniform_location(program, "nv12"),
@@ -234,6 +242,11 @@ impl Video {
     /// Whether Venus's buffers can be imported.
     pub fn imports(&self) -> bool {
         self.egl.is_some()
+    }
+
+    /// Why they can't (empty when they can).
+    pub fn why_not(&self) -> &'static str {
+        self.why
     }
 
     /// Before a paint: every player's newer picture into its texture. GL state left as WebRender's frame start resets
@@ -495,7 +508,8 @@ impl Video {
             };
             println!(
                 "neowebe: video {} ms: {} shown ({:.1} fps, {} zero-copy, {} uploaded), {handed} handed, {dropped} \
-                 dropped; {} imports avg {:.1} ms, upload avg {:.1} ms, convert cpu avg {:.2} ms, gpu avg {gpu} ms",
+                 dropped; {} imports avg {:.1} ms, upload avg {:.1} ms, convert cpu avg {:.2} ms, gpu avg {gpu} ms; \
+                 handles {}",
                 span.as_millis(),
                 s.shown,
                 s.shown as f64 / span.as_secs_f64(),
@@ -505,6 +519,7 @@ impl Video {
                 ms(s.import, s.imports),
                 ms(s.upload, s.uploaded),
                 ms(s.cpu, s.shown),
+                crate::gles::handles(),
             );
         }
         *s = Stats::default();

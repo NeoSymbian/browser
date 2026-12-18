@@ -164,6 +164,29 @@ void main() {
 }
 ";
 
+/// The bare-fence probe: a dispatch that does nothing, so a fence's round trip (submit, the GPU's interrupt, the wake)
+/// can be told from the work a fill waits for.
+const PROBE_SHADER: &str = "#version 310 es
+layout(local_size_x = 1) in;
+void main() {}
+";
+
+/// The process's open handles (`RThread::HandleCount`): a leak of kernel objects shows as a climb, and at
+/// `KObjectIxMaxHandles` (32768) every new mutex, semaphore or chunk fails.
+pub(crate) fn handles() -> i32 {
+    let (mut process, mut thread) = (0i32, 0i32);
+    // SAFETY: Exec::HandleCount(thread handle, TInt& process count, TInt& thread count) writes the two counts
+    unsafe {
+        e32::sys::swi::exec4::<{ e32::sys::execs::slow::HANDLE_COUNT }>(
+            e32::sys::KCURRENT_THREAD_HANDLE as u32,
+            &mut process as *mut i32 as u32,
+            &mut thread as *mut i32 as u32,
+            0,
+        )
+    };
+    process
+}
+
 /// NEOWEB's buffers on the GPU page path.
 struct Page {
     /// per index: the GL buffer over the imported chunk and its memory object
@@ -185,6 +208,13 @@ struct Times {
     gpu_n: u32,
     fills: u32,
     fill: Duration,
+    /// a fill's parts: waiting for the paint's frame (flushed in `painted`), the copy's dispatch and flush, its wait
+    frame_wait: Duration,
+    copy_cpu: Duration,
+    copy_wait: Duration,
+    /// `painted`'s flush of WebRender's frame to the GPU (Mesa's batch flush and submit: CPU time)
+    flushes: u32,
+    flush: Duration,
     reads: u32,
     read: Duration,
     /// a paint's query: begun (until the paint ends), then ended (until its result is read); spare names
@@ -210,6 +240,9 @@ pub struct GlesRenderingContext {
     copy: u32,
     copy_src: i32,
     copy_geo: i32,
+    probe: u32,
+    /// the last paint's fence (made and flushed in `painted`), until a fill waits for it
+    frame: Cell<*const c_void>,
     page: RefCell<Option<Page>>,
     times: RefCell<Times>,
     /// GL4: inline video's pictures to RGB before each paint (`None`: its program didn't build)
@@ -289,7 +322,8 @@ impl GlesRenderingContext {
             .join(" ");
         println!("neowebe: gles {renderer}, {version}");
         let ext = Ext::load(&extensions).map_err(&fail)?;
-        let copy = compile_copy(&*gl).map_err(&fail)?;
+        let copy = compile_copy(&*gl, COPY_SHADER).map_err(&fail)?;
+        let probe = compile_copy(&*gl, PROBE_SHADER).map_err(&fail)?;
         let video = crate::video::Video::new(&*gl, dpy, &extensions, proc_address)
             .inspect_err(|e| println!("neowebe: video on the GPU off: {e}"))
             .ok();
@@ -308,6 +342,8 @@ impl GlesRenderingContext {
             depth: Cell::new(0),
             rendered: Cell::new(false),
             copy,
+            probe,
+            frame: Cell::new(std::ptr::null()),
             page: RefCell::new(None),
             times: RefCell::new(Times::default()),
             video: RefCell::new(video),
@@ -320,9 +356,9 @@ impl GlesRenderingContext {
         &self.renderer
     }
 
-    /// GL4: inline video goes through the GPU (`Some`), importing Venus's buffers (`Some(true)`) or uploading.
-    pub fn video(&self) -> Option<bool> {
-        self.video.borrow().as_ref().map(|v| v.imports())
+    /// GL4: inline video goes through the GPU (`Some`), importing Venus's buffers (`Some("")`) or uploading (why not).
+    pub fn video(&self) -> Option<&'static str> {
+        self.video.borrow().as_ref().map(|v| v.why_not())
     }
 
     /// The FBO's storage for `size`: an RGBA8 texture (the copy samples it) and a depth-stencil renderbuffer.
@@ -463,6 +499,16 @@ impl GlesRenderingContext {
         let rows = p.rows.min((size.height as usize).saturating_sub(p.skip));
         let gl = &self.gl;
         let stride = p.width * 4;
+        // the paint's frame first, so its GPU time and the copy's show apart
+        let frame = self.frame.replace(std::ptr::null());
+        // SAFETY: a fence painted() made, deleted once waited for
+        let framed = frame.is_null()
+            || unsafe {
+                let r = (self.ext.client_wait_sync)(frame, 0, 1_000_000_000);
+                (self.ext.delete_sync)(frame);
+                r == ALREADY_SIGNALED || r == CONDITION_SATISFIED
+            };
+        let t1 = Instant::now();
         gl.use_program(self.copy);
         gl.active_texture(gl::TEXTURE0);
         gl.bind_texture(gl::TEXTURE_2D, self.color.get());
@@ -476,7 +522,7 @@ impl GlesRenderingContext {
             size.height as i32 - 1 - p.skip as i32,
         );
         // SAFETY: GLES 3.1 calls on the buffer imported for `index`; the range lies inside its storage
-        let done = unsafe {
+        let (done, t2) = unsafe {
             (self.ext.bind_buffer_range)(
                 SHADER_STORAGE_BUFFER,
                 0,
@@ -489,17 +535,25 @@ impl GlesRenderingContext {
             }
             (self.ext.memory_barrier)(ALL_BARRIER_BITS);
             let sync = (self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.flush();
+            let t2 = Instant::now();
             // the display reads the buffer once NEOWEB presents it: the copy must be in memory by then
-            let r = (self.ext.client_wait_sync)(sync, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+            let r = (self.ext.client_wait_sync)(sync, 0, 1_000_000_000);
             (self.ext.delete_sync)(sync);
             (self.ext.bind_buffer_range)(SHADER_STORAGE_BUFFER, 0, 0, 0, 0);
-            r
+            (r, t2)
         };
         gl.bind_texture(gl::TEXTURE_2D, 0);
         gl.use_program(0);
         let mut times = self.times.borrow_mut();
         times.fills += 1;
         times.fill += t.elapsed();
+        times.frame_wait += t1 - t;
+        times.copy_cpu += t2 - t1;
+        times.copy_wait += t2.elapsed();
+        if !framed {
+            return Err("frame fence: not signalled in 1 s".into());
+        }
         if done != ALREADY_SIGNALED && done != CONDITION_SATISFIED {
             return Err(format!("copy fence: {done:#x}"));
         }
@@ -520,15 +574,24 @@ impl GlesRenderingContext {
         } else {
             "-".into()
         };
+        let probe = self.probe().map_or("-".into(), |d| {
+            format!("{:.2}", d.as_micros() as f64 / 1000.0)
+        });
         println!(
-            "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, fill {} avg {:.1} ms, read {} avg {:.1} ms",
+            "neowebe: gl {} paints/{} ms ({:.1} fps): gpu avg {gpu} ms, flush avg {:.1} ms; fill {} avg {:.1} ms \
+             (frame wait {:.1}, copy cpu {:.1}, copy wait {:.1}); probe {probe} ms; read {} avg {:.1} ms; handles {}",
             t.paints,
             span.as_millis(),
             t.paints as f64 / span.as_secs_f64(),
+            avg(t.flush, t.flushes),
             t.fills,
             avg(t.fill, t.fills),
+            avg(t.frame_wait, t.fills),
+            avg(t.copy_cpu, t.fills),
+            avg(t.copy_wait, t.fills),
             t.reads,
             avg(t.read, t.reads),
+            handles(),
         );
         let (open, pending, free) = (t.open.take(), t.pending.take(), std::mem::take(&mut t.free));
         *t = Times {
@@ -537,6 +600,22 @@ impl GlesRenderingContext {
             free,
             ..Times::default()
         };
+    }
+
+    /// A bare fence's round trip: an empty dispatch, flushed and waited for (`None`: the fence failed).
+    fn probe(&self) -> Option<Duration> {
+        let t = Instant::now();
+        self.gl.use_program(self.probe);
+        // SAFETY: GLES 3.1 calls; the fence is deleted here
+        let r = unsafe {
+            (self.ext.dispatch_compute)(1, 1, 1);
+            let sync = (self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0);
+            let r = (self.ext.client_wait_sync)(sync, SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+            (self.ext.delete_sync)(sync);
+            r
+        };
+        self.gl.use_program(0);
+        (r == ALREADY_SIGNALED || r == CONDITION_SATISFIED).then(|| t.elapsed())
     }
 
     /// The last paint's GPU time, if its query has a result; the query goes back to the free list.
@@ -559,10 +638,10 @@ impl GlesRenderingContext {
     }
 }
 
-/// The copy program, or why it didn't build.
-fn compile_copy(gl: &dyn Gl) -> Result<u32, String> {
+/// A compute program (the copy, the probe), or why it didn't build.
+fn compile_copy(gl: &dyn Gl, source: &str) -> Result<u32, String> {
     let shader = gl.create_shader(COMPUTE_SHADER);
-    gl.shader_source(shader, &[COPY_SHADER.as_bytes()]);
+    gl.shader_source(shader, &[source.as_bytes()]);
     gl.compile_shader(shader);
     let mut ok = [0];
     // SAFETY: one integer into a one-element slice
@@ -643,6 +722,20 @@ impl PageContext for GlesRenderingContext {
             unsafe { (timer.end_query)(TIME_ELAPSED) };
             t.pending = Some(q);
         }
+        // the frame to the GPU now, not when NEOWEB asks for its FILL: surfaceless EGL has no SwapBuffers to flush it
+        let t0 = Instant::now();
+        // SAFETY: a new fence; the one it replaces (a frame no fill took) is deleted
+        unsafe {
+            let old = self
+                .frame
+                .replace((self.ext.fence_sync)(SYNC_GPU_COMMANDS_COMPLETE, 0));
+            if !old.is_null() {
+                (self.ext.delete_sync)(old);
+            }
+        }
+        self.gl.flush();
+        t.flushes += 1;
+        t.flush += t0.elapsed();
     }
 
     fn gpu(&self) -> Option<&GlesRenderingContext> {
@@ -738,6 +831,11 @@ impl RenderingContext for GlesRenderingContext {
 impl Drop for GlesRenderingContext {
     fn drop(&mut self) {
         self.end();
+        let frame = self.frame.replace(std::ptr::null());
+        if !frame.is_null() {
+            // SAFETY: a fence painted() made
+            unsafe { (self.ext.delete_sync)(frame) };
+        }
         // SAFETY: the display and context this made
         unsafe {
             eglMakeCurrent(
