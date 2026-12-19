@@ -1085,6 +1085,7 @@ impl Event {
                 seq: r.u32()?,
                 buffer: match r.u8()? {
                     b @ (0 | 1 | SURFACE_FRAME | GL_FRAME) => b,
+                    b if b & 0xf0 == PLANE_FRAME => b,
                     _ => return Err(BadMessage),
                 },
                 width: r.u32()?,
@@ -1479,6 +1480,18 @@ mod tests {
             Event::Frame {
                 seq: 11,
                 buffer: GL_FRAME,
+                width: 1080,
+                height: 1748,
+                dirty: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1080,
+                    h: 1748,
+                },
+            },
+            Event::Frame {
+                seq: 12,
+                buffer: PLANE_FRAME | 1 << 2 | 2,
                 width: 1080,
                 height: 1748,
                 dirty: Rect {
