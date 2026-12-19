@@ -5,7 +5,8 @@
 //! - **DOWNLOAD:** one thread per download writes `DL_DIR<sha256>.part`, resumed with `Range` (a 200 or 416 reply
 //!   starts it again), checks the sha256 and renames it `<sha256>.pkg`. A network failure keeps the part for a later
 //!   resume; a wrong sha256 deletes it.
-//! - **POST** (1.1, ratings): the same worker threads send a JSON body to an app's rating URL; no redirects.
+//! - **POST** (1.1, ratings; 1.2 POST_REPLY, app reports): the same worker threads send a JSON body to an app's rating
+//!   or reports URL; no redirects. POST_REPLY hands back the reply's body (the report's tracker).
 //! - **WATCH** is completed by the download's thread (message handles are valid in every thread of the process).
 
 #[cfg(target_os = "symbian")]
@@ -27,7 +28,7 @@ use e32::sys::err::{
 // the whole contract is kept identical to the store copy, client-side items included
 mod ipc;
 use ipc::{
-    CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, MAX_POST, ORIGIN, allowed, allowed_post,
+    CLIENT_SID, DL_DIR, FINISHED, KERR_CORRUPT, MAX_POST, MAX_REPLY, ORIGIN, allowed, allowed_post,
     http_error, op,
 };
 
@@ -217,7 +218,8 @@ fn get(agent: &ureq::Agent, kept: &Kept, m: &Message) -> Result<i32, i32> {
     }
 }
 
-/// POST slot 1's JSON to slot 0's rating URL: 0 for a 2xx reply, else its [`http_error`].
+/// POST slot 1's JSON to slot 0's rating or reports URL: for a 2xx reply 0 (POST) or the reply's length, written
+/// to slot 2 (POST_REPLY); else its [`http_error`].
 fn post(agent: &ureq::Agent, m: &Message) -> Result<i32, i32> {
     let url = String::from_utf8(m.read8_vec(0)?).map_err(|_| KERR_ARGUMENT)?;
     if !allowed_post(&url) {
@@ -227,18 +229,31 @@ fn post(agent: &ureq::Agent, m: &Message) -> Result<i32, i32> {
     if body.len() > MAX_POST {
         return Err(KERR_ARGUMENT);
     }
-    let resp = agent
+    let mut resp = agent
         .post(&url)
         .header("User-Agent", "storeget")
         .header("Content-Type", "application/json")
         .send(&body[..])
         .map_err(net_err)?;
     let status = resp.status();
-    if status.is_success() {
-        Ok(0)
-    } else {
-        Err(http_error(status.as_u16()))
+    if !status.is_success() {
+        return Err(http_error(status.as_u16()));
     }
+    if m.function() != op::POST_REPLY {
+        return Ok(0);
+    }
+    let max = m.des_max_len(2)?.min(MAX_REPLY);
+    let reply = resp
+        .body_mut()
+        .with_config()
+        .limit(max as u64)
+        .read_to_vec()
+        .map_err(|e| match e {
+            ureq::Error::BodyExceedsLimit(_) => KERR_OVERFLOW,
+            e => net_err(e),
+        })?;
+    m.write8(2, &reply, 0)?;
+    Ok(reply.len() as i32)
 }
 
 /// The GET threads: they take GET and POST messages from the returned queue.
@@ -255,7 +270,7 @@ fn get_threads(agent: &ureq::Agent) -> Sender<Message> {
                 loop {
                     let m = rx.lock().unwrap().recv();
                     let Ok(m) = m else { break };
-                    let r = if m.function() == op::POST {
+                    let r = if matches!(m.function(), op::POST | op::POST_REPLY) {
                         post(&agent, &m)
                     } else {
                         get(&agent, &kept, &m)
@@ -514,7 +529,7 @@ impl Service for StoreGet {
     fn message(&mut self, session: &mut u32, m: Message) {
         let job = || self.jobs.get(&m.int(0)).cloned();
         match m.function() {
-            op::GET | op::POST => {
+            op::GET | op::POST | op::POST_REPLY => {
                 if let Err(e) = self.gets.send(m) {
                     e.0.complete(KERR_NO_MEMORY);
                 }
