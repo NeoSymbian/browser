@@ -12,6 +12,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 e32.workspace = true
+# the 30 s handles line: the open descriptors by kind (src/neodiag.rs)
+libc.workspace = true
 neoweb-proto = { path = "../../app/neoweb-proto" }
 neoweb-core = { path = "../../app/neoweb-core" }
 cxxrt = { path = "../cxxrt" }
@@ -50,6 +52,9 @@ getrandom03 = { package = "getrandom", version = "0.3" }
 [features]
 # WB8d: SpiderMonkey with its ARM JIT (Baseline Interpreter + Baseline JIT, Ion off); on unless JIT_OFF exists (WB9b)
 jit = ["servo/js_jit"]
+# E: P.I.P.S. mutexes, condvars, semaphores, mappings and threads counted on the 30 s handles line; the archive needs
+# `objcopy --redefine-syms=neodiag.syms` before the EXE link (src/neodiag.rs)
+neodiag = []
 
 [build-dependencies]
 # GL3: src/trap.cpp, built only with Mesa (NEOMESA_DIR)

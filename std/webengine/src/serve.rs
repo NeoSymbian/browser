@@ -28,8 +28,8 @@ use e32::server::{Message, Server, Service};
 use e32::sys::TVersion;
 use euclid::Scale;
 use neoweb_proto::{
-    Command, DialogKind, Event, FrameHeader, GL_FRAME, Load, MediaOp, NO_TAB, PageErrorKind,
-    PressKind, Rect, SURFACE_FRAME, SelectItem, SelectOp, TouchKind, func,
+    Command, DialogKind, Event, FrameHeader, GL_FRAME, Load, MediaOp, NO_TAB, PLANE_FRAME,
+    PageErrorKind, PressKind, Rect, SURFACE_FRAME, SelectItem, SelectOp, TouchKind, func,
 };
 use servo::{
     AllowOrDenyRequest, ClipboardDelegate, Code, ConsoleLogLevel, CookieSource,
@@ -99,6 +99,17 @@ enum GlOp {
     End,
     /// `func::FILL`
     Fill(usize),
+    /// GL5's `func::PLANE`: NEOWEB's display-plane buffer `index` of `count`, `w` x `h` pixels, `stride` bytes a row
+    Plane {
+        index: usize,
+        count: usize,
+        chunk: Chunk,
+        w: i32,
+        h: i32,
+        stride: i32,
+    },
+    /// `func::PLANE` with count 0: the page plane ends
+    PlanesEnd,
 }
 
 // SAFETY: a chunk handle is the process's (EOwnerProcess), usable and closable from any of its threads
@@ -260,7 +271,7 @@ impl Service for Engine {
                 m.complete(r);
             }
             // GL3: done on the main thread, which completes them
-            func::BUFFERS | func::FILL if !self.gpu.load(Ordering::Relaxed) => {
+            func::BUFFERS | func::FILL | func::PLANE if !self.gpu.load(Ordering::Relaxed) => {
                 m.complete(KERR_NOT_SUPPORTED)
             }
             func::BUFFERS => {
@@ -277,6 +288,26 @@ impl Service for Engine {
                             skip: skip.into(),
                             top: (m.int(3) & 0xffff) as usize,
                             rows: (m.int(3) >> 16 & 0xffff) as usize,
+                        },
+                        Err(e) => return m.complete(e),
+                    }
+                };
+                self.shared.lock().unwrap().gl_ops.push_back((m, op));
+                self.waker.wake();
+            }
+            func::PLANE => {
+                let (index, count) = ((m.int(1) & 0xff) as usize, (m.int(1) >> 8 & 0xff) as usize);
+                let op = if count == 0 {
+                    GlOp::PlanesEnd
+                } else {
+                    match m.open_chunk(0) {
+                        Ok(chunk) => GlOp::Plane {
+                            index,
+                            count,
+                            chunk,
+                            w: m.int(2) & 0xffff,
+                            h: m.int(2) >> 16 & 0xffff,
+                            stride: m.int(3),
                         },
                         Err(e) => return m.complete(e),
                     }
@@ -897,6 +928,8 @@ struct Stats {
     copy: Duration,
     /// GL9: the main thread's waits: for NEOWEB (a GPU page frame not filled yet), for Servo (no new frame), other
     idle: [Duration; 3],
+    /// GL5: of the frames, those drawn straight into the page plane
+    planes: u32,
     /// GL9: GPU page frames filled, and their time from posted to NEOWEB's FILL
     filled: u32,
     fill_after: Duration,
@@ -943,12 +976,13 @@ impl Stats {
         {
             let n = self.frames.max(1);
             println!(
-                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct{}",
+                "neowebe: {} frames/{} ms: paint avg {} ms, copy avg {} ms, {} direct, {} into the page plane{}",
                 self.frames,
                 t.elapsed().as_millis(),
                 self.paint.as_millis() / n as u128,
                 self.copy.as_millis() / n as u128,
                 self.direct,
+                self.planes,
                 if self.read > 0 {
                     format!(
                         ", {} read back ({} between buffers): NEOWEB gave no page path (its \"neoweb: gpu page path\" line says why)",
@@ -991,6 +1025,10 @@ fn rows_sample(px: &[u32], stride: usize, w: usize, h: usize) -> u32 {
 struct Buffers {
     held: [Option<u32>; 2],
     surface: Option<u32>,
+    /// GL5: the page plane's buffers (frames drawn into them, until NEOWEB's FrameShown), and which set they are
+    /// (`func::PLANE` index-0 calls since the client came: its frames name it, mod 4)
+    plane: [Option<u32>; neoweb_proto::PLANES],
+    plane_set: u8,
     seq: u32,
 }
 
@@ -1000,7 +1038,12 @@ impl Buffers {
     }
 
     fn shown(&mut self, seq: u32) {
-        for h in self.held.iter_mut().chain([&mut self.surface]) {
+        for h in self
+            .held
+            .iter_mut()
+            .chain([&mut self.surface])
+            .chain(&mut self.plane)
+        {
             if *h == Some(seq) {
                 *h = None;
             }
@@ -1180,6 +1223,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
     let mut stats = Stats::default();
     // GL9: the GPU page frame posted and not yet filled by NEOWEB, and when it was posted
     let mut gl_posted: Option<std::time::Instant> = None;
+    // GL5: the page plane's set now (`Buffers::plane_set`), for the fill thread's posts
+    let plane_set = Arc::new(std::sync::atomic::AtomicU32::new(0));
     // GL13: the GPU page path ended this long ago, and whether a frame was read back since
     let mut gl_gap: Option<(std::time::Instant, bool)> = None;
     // GL13: NEOWEB on screen (1.13): hidden, nothing is painted
@@ -1246,6 +1291,8 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             if std::mem::take(&mut s.reset) {
                 buffers.held = [None, None];
                 buffers.surface = None;
+                buffers.plane = Default::default();
+                buffers.plane_set = 0;
                 pending = true; // the new client sees the current page at once
                 #[cfg(gles)]
                 if let Some(g) = ctx.gpu() {
@@ -1257,6 +1304,16 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             drop(s);
             let was_gl = gl_page;
             for (m, op) in ops {
+                // GL5: a new set of planes (or none) holds no frame; frames of the old set still on their way are
+                // dropped (`plane_frame`)
+                if let GlOp::Plane { index: 0, .. } | GlOp::PlanesEnd = op {
+                    buffers.plane = Default::default();
+                    buffers.plane_set = buffers
+                        .plane_set
+                        .wrapping_add(u8::from(matches!(op, GlOp::Plane { .. })));
+                    plane_set.store(buffers.plane_set.into(), Ordering::Relaxed);
+                    pending = true;
+                }
                 if gl_op(&*ctx, m, op, &mut gl_page, &mut pending)
                     && let Some(at) = gl_posted.take()
                 {
@@ -1556,7 +1613,15 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
                 rows: p.rows as u32,
             }));
         }
+        // GL5: the page plane's buffers when NEOWEB gave them (the GPU page path on): a frame into each one NEOWEB
+        // doesn't hold, so paints follow the display (the shell lets one go as the next is scanned out)
+        let planes = if gl_page && into.is_none() {
+            plane_count(&*ctx)
+        } else {
+            0
+        };
         let free = match into {
+            _ if planes > 0 => buffers.plane[..planes].iter().position(Option::is_none),
             // GL3's frames are in the GPU buffer. GL9: paced by NEOWEB's FILL, not its FrameShown: that comes before
             // its FILL, which then waited behind the next paint while NEOWEB, blocked in it, took no frame (16 fps);
             // a frame NEOWEB doesn't fill (the rows covered) holds the next one back GL_UNFILLED at most
@@ -1576,13 +1641,48 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
             pending = false;
             check(&"before paint");
             let _ = ctx.dirty(); // only this paint's composite counts
+            draw_into(&*ctx, (planes > 0).then_some(i));
             let t0 = std::time::Instant::now();
             webview.paint();
             ctx.painted();
+            draw_into(&*ctx, None); // any other paint goes into the FBO, never into a plane NEOWEB holds
             media_neo::painted();
             let t1 = std::time::Instant::now();
             check(&"after paint");
             // GL3: the frame is in the GPU buffer; NEOWEB fills its own from it
+            if planes > 0 {
+                if let Some(d) = ctx.dirty() {
+                    stats.add(t1 - t0, Duration::ZERO, true);
+                    stats.planes += 1;
+                    buffers.seq = buffers.seq.wrapping_add(1);
+                    buffers.plane[i] = Some(buffers.seq);
+                    plane_frame(
+                        &*ctx,
+                        &shared,
+                        &plane_set,
+                        delegate.tabs.borrow().shown.unwrap_or(NO_TAB),
+                        Event::Frame {
+                            seq: buffers.seq,
+                            buffer: PLANE_FRAME | (buffers.plane_set & 3) << 2 | i as u8,
+                            width: d.width() as u32,
+                            height: d.height() as u32,
+                            dirty: Rect {
+                                x: 0,
+                                y: 0,
+                                w: d.width(),
+                                h: d.height(),
+                            },
+                        },
+                    );
+                }
+                drop(page_rows);
+                stats.report();
+                gl_report(&*ctx);
+                let t = std::time::Instant::now();
+                waker.wait(Duration::from_millis(20));
+                stats.idle(t.elapsed(), Idle::Neoweb);
+                continue;
+            }
             if gl_page && into.is_none() {
                 if let Some(d) = ctx.dirty() {
                     stats.add(t1 - t0, Duration::ZERO, true);
@@ -1695,7 +1795,7 @@ pub fn serve(log: log::LevelFilter) -> Result<(), String> {
         stats.report();
         gl_report(&*ctx);
         // GL9: what the main thread waits for when it doesn't paint
-        let why = if gl_page && gl_posted.is_some() {
+        let why = if gl_page && (gl_posted.is_some() || planes > 0 && free.is_none()) {
             Idle::Neoweb
         } else if !pending {
             Idle::Servo
@@ -1777,6 +1877,7 @@ fn gl_op(
             }
             GlOp::End => {
                 g.end();
+                g.end_planes();
                 if std::mem::take(on) {
                     println!("neowebe: gpu page path off");
                     *pending = true; // the page goes back to frames
@@ -1787,6 +1888,43 @@ fn gl_op(
                 Ok(()) => return true,
                 Err((e, m)) => (Err(e), m),
             },
+            GlOp::Plane {
+                index,
+                count,
+                chunk,
+                w,
+                h,
+                stride,
+            } => {
+                let r = if count > neoweb_proto::PLANES {
+                    Err(format!("{count} planes"))
+                } else {
+                    let handle = chunk.handle();
+                    std::mem::forget(chunk); // the GL context takes the handle over
+                    g.plane(index, count, handle, (w, h, stride))
+                };
+                if r.is_ok() && g.planes() > 0 {
+                    println!(
+                        "neowebe: page plane on: {count} buffers {w}x{h}, {stride} bytes a row"
+                    );
+                }
+                // the page plane only: the 1.12 path (FILL) goes on without it
+                if let Err(e) = r {
+                    println!("neowebe: page plane: {e}");
+                    g.end_planes();
+                    m.complete(KERR_NOT_SUPPORTED);
+                } else {
+                    m.complete(0);
+                }
+                return false;
+            }
+            GlOp::PlanesEnd => {
+                if g.planes() > 0 {
+                    println!("neowebe: page plane off");
+                }
+                g.end_planes();
+                (Ok(()), m)
+            }
         };
         match r {
             Ok(()) => m.complete(0),
@@ -1794,6 +1932,7 @@ fn gl_op(
                 println!("neowebe: gpu page path: {e}");
                 *on = false;
                 g.end();
+                g.end_planes();
                 m.complete(KERR_NOT_SUPPORTED);
             }
         }
@@ -1802,6 +1941,67 @@ fn gl_op(
     let _ = (ctx, op, on, pending);
     m.complete(KERR_NOT_SUPPORTED);
     false
+}
+
+/// GL5: how many page-plane buffers the GPU context has (0: none, or no GPU).
+fn plane_count(ctx: &dyn crate::swgl::PageContext) -> usize {
+    #[cfg(gles)]
+    if let Some(g) = ctx.gpu() {
+        return g.planes();
+    }
+    let _ = ctx;
+    0
+}
+
+/// GL5: the next paint draws into page-plane buffer `i` (`None`: the GPU context's own FBO).
+fn draw_into(ctx: &dyn crate::swgl::PageContext, i: Option<usize>) {
+    #[cfg(gles)]
+    if let Some(g) = ctx.gpu() {
+        g.draw_into(i);
+    }
+    let _ = (ctx, i);
+}
+
+/// GL5: post `frame` (drawn into a page-plane buffer) to NEOWEB once the GPU has drawn it, from the fill thread. A
+/// frame of a set NEOWEB has let go since is dropped (its FrameShown then never comes, and is not needed: a new set
+/// holds nothing); one the GPU failed goes as a GL3 frame (NEOWEB fills its buffers from it).
+fn plane_frame(
+    ctx: &dyn crate::swgl::PageContext,
+    shared: &SharedRef,
+    set: &Arc<std::sync::atomic::AtomicU32>,
+    tab: u32,
+    frame: Event,
+) {
+    #[cfg(gles)]
+    if let Some(g) = ctx.gpu() {
+        let (shared, set, now) = (shared.clone(), set.clone(), set.load(Ordering::Relaxed));
+        g.plane_done(Box::new(move |ok| {
+            let mut s = shared.lock().unwrap();
+            if set.load(Ordering::Relaxed) != now {
+                return;
+            }
+            let frame = match frame {
+                Event::Frame {
+                    seq,
+                    width,
+                    height,
+                    dirty,
+                    ..
+                } if !ok => Event::Frame {
+                    seq,
+                    buffer: GL_FRAME,
+                    width,
+                    height,
+                    dirty,
+                },
+                f => f,
+            };
+            s.post(tab, frame);
+        }));
+        return;
+    }
+    let _ = (ctx, set);
+    shared.lock().unwrap().post(tab, frame);
 }
 
 /// GL3's timing line (paint GPU time, fills, reads), every 2 s.
@@ -1838,6 +2038,7 @@ fn heap(line: bool) -> Option<(u32, u32)> {
             mb(committed),
             mb(max)
         );
+        println!("neowebe: {}", crate::neodiag::line());
     }
     (used as u64 >= mark).then(|| (mb(used), mb(max)))
 }

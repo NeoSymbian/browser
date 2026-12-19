@@ -177,6 +177,27 @@ impl Engine {
         Ok(())
     }
 
+    /// GL5's page plane ([`func::PLANE`]): NEOWEB's neoui video-plane buffers (chunk handles), `w` x `h` pixels,
+    /// `stride` bytes a row, for the engine to draw the page into; `None` ends it.
+    pub fn plane(&self, target: Option<(&[i32], i32, i32, i32)>) -> Result<(), i32> {
+        let Some((handles, w, h, stride)) = target else {
+            let mut args = TIpcArgs::new();
+            args.int(0, 0).int(1, 0);
+            e32::dprintln!("neoweb: -> Plane off");
+            return self.session.send_receive(func::PLANE, &args).map(|_| ());
+        };
+        e32::dprintln!("neoweb: -> Plane {} {}x{}", handles.len(), w, h);
+        for (i, &handle) in handles.iter().enumerate() {
+            let mut args = TIpcArgs::new();
+            args.handle(0, handle)
+                .int(1, i as i32 | (handles.len() as i32) << 8)
+                .int(2, w & 0xffff | h << 16)
+                .int(3, stride);
+            self.session.send_receive(func::PLANE, &args)?;
+        }
+        Ok(())
+    }
+
     /// GL3: the engine's session, for neoapp's fill callback ([`fill`]).
     pub fn session(&self) -> Rc<Session> {
         self.session.clone()
@@ -397,6 +418,13 @@ impl Connection {
     pub fn buffers(&self, target: Option<GlTarget<'_>>) -> Result<(), i32> {
         match self {
             Self::Online { engine, .. } => engine.buffers(target),
+            _ => Err(err::KERR_SERVER_TERMINATED),
+        }
+    }
+
+    pub fn plane(&self, target: Option<(&[i32], i32, i32, i32)>) -> Result<(), i32> {
+        match self {
+            Self::Online { engine, .. } => engine.plane(target),
             _ => Err(err::KERR_SERVER_TERMINATED),
         }
     }

@@ -8760,6 +8760,7 @@ dependencies = [
  "glow",
  "image",
  "ipc-channel",
+ "libc",
  "log",
  "media-neo",
  "neoweb-core",

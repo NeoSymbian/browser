@@ -31,8 +31,8 @@ use neoweb_core::{
     Header, LiveTab, START, Security, count_label, media, safety, site, site_letter, start,
 };
 use neoweb_proto::{
-    Command, DialogKind, Event, GL_FRAME, MediaOp, PageErrorKind, PressKind, SURFACE_FRAME,
-    SelectItem, SelectOp, TouchKind,
+    Command, DialogKind, Event, GL_FRAME, MediaOp, PLANE_FRAME, PLANES, PageErrorKind, PressKind,
+    SURFACE_FRAME, SelectItem, SelectOp, TouchKind,
 };
 use neoweb_ui::{
     BrowserApp, BrowserState, KeyboardFocus, Kit, RecentFile, SelectRow, ShortcutTile, Spot,
@@ -102,6 +102,20 @@ const WHY: &str = "Up to 6 pages stay loaded, so the phone keeps memory free. An
                    again when you open it: what you typed in it is lost.";
 
 /// The opened pages (UI2), the shown tab's page, the pages visited (title, address; oldest first), the chrome.
+/// GL5: the page plane's buffers (neoui `VIDEO_BUFFERS`, kept open while the engine draws into them).
+struct PagePlane {
+    _chunks: Vec<e32::chunk::Chunk>,
+    /// the page rows (top, count) it was made for, and its own height (the count made even)
+    rows: (i32, i32),
+    h: i32,
+    /// its number (mod 4), as the engine's frames name it
+    set: u8,
+    /// the engine's frame in each buffer the shell holds, answered with FrameShown once it is released
+    held: [Option<u32>; PLANES],
+    /// the last frame shown on the plane, until neoapp's own buffers have it too (ms)
+    shown_at: Option<u64>,
+}
+
 #[derive(Default)]
 struct Model {
     tabs: Tabs,
@@ -138,6 +152,11 @@ struct Model {
     /// the display scans out), not the surface's; the engine has no such path (it draws with SWGL)
     page_gl: bool,
     gl_refused: bool,
+    /// GL5: the page plane over `page_rows` (the engine draws the page into neoui video-plane buffers, which the
+    /// display scans out: no copy); the engine or the shell has none; `func::PLANE` sets sent since the engine came
+    plane: Option<PagePlane>,
+    plane_refused: bool,
+    plane_sets: u8,
     /// GL8: the last logged reason the GPU page path isn't wanted (`None`: wanted)
     page_why: Option<&'static str>,
     /// the keyboard last asked of the UI server: (open, KeyboardFocus.seq, mode)
@@ -1726,7 +1745,18 @@ fn run() -> Result<(), i32> {
         let mut next = pin!(shell_event(&app));
         loop {
             // Both NEXT_EVENT requests stay pinned when a timer or the other server wakes us.
-            let pressing = m.press.map(|p| p.at + PRESS_MS).or(m.owner.wake_at());
+            // GL5: the page plane's settled frame into neoapp's buffers too (see `plane_sync`)
+            let settle = m
+                .plane
+                .as_ref()
+                .and_then(|p| p.shown_at)
+                .map(|t| t + SETTLE_MS);
+            let pressing = m.press.map(|p| p.at + PRESS_MS).or(m
+                .owner
+                .wake_at()
+                .into_iter()
+                .chain(settle)
+                .min());
             let event = rt::select(
                 next.as_mut(),
                 rt::select(
@@ -1860,6 +1890,11 @@ fn run() -> Result<(), i32> {
                     result = update.and_then(|update| match update {
                         Update::Connected => {
                             (m.page_rows, m.page_refused, m.gl_refused) = (None, false, false);
+                            // GL5: the old engine's planes go (the shell lets their buffers go)
+                            if m.plane.take().is_some() {
+                                let _ = app.video_off();
+                            }
+                            (m.plane_refused, m.plane_sets) = (false, 0);
                             let size = resize(&app, &ui);
                             connection.send(size.clone())?;
                             m.sent = Some(size);
@@ -1926,6 +1961,43 @@ fn run() -> Result<(), i32> {
                                 app.foreign_changed();
                             }
                             connection.send(Command::FrameShown { seq })
+                        }
+                        // GL5: a page frame in a page-plane buffer: shown over the page rows, answered once the
+                        // shell lets it go; when it can't be shown now (something over NEOWEB), neoapp fills its own
+                        // buffers with it (the 1.12 path)
+                        Update::Event(Event::Frame { seq, buffer, .. })
+                            if buffer & 0xf0 == PLANE_FRAME =>
+                        {
+                            let k = usize::from(buffer & 3);
+                            let width = app.width as u32;
+                            let plane = m
+                                .plane
+                                .as_mut()
+                                .filter(|p| p.set & 3 == buffer >> 2 & 3 && k < PLANES && m.page_gl);
+                            let shown = plane.map(|p| {
+                                let r = neoui_proto::Rect::new(0, p.rows.0, width, p.h as u32);
+                                match app.video_show(k, false, false, r) {
+                                    Ok(()) => {
+                                        p.held[k] = Some(seq);
+                                        p.shown_at = Some(e32::time::millis());
+                                        true
+                                    }
+                                    Err(e) => {
+                                        if e != e32::sys::err::KERR_NOT_READY {
+                                            dprintln!("neoweb: page plane show {}: {}", k, e);
+                                        }
+                                        false
+                                    }
+                                }
+                            });
+                            if shown == Some(true) {
+                                Ok(())
+                            } else {
+                                if shown == Some(false) {
+                                    app.foreign_changed();
+                                }
+                                connection.send(Command::FrameShown { seq })
+                            }
                         }
                         Update::Event(Event::Frame {
                             seq,
@@ -2129,6 +2201,7 @@ fn run() -> Result<(), i32> {
                     (m.page_rows, m.page_gl) = (None, false);
                 }
             }
+            plane_sync(&app, &mut connection, &mut m);
             if m.page_rows.is_some() && m.page_rows != want {
                 let _ = connection.surface(None);
                 if let Some((top, n)) = m.page_rows.take()
@@ -2209,6 +2282,79 @@ fn run() -> Result<(), i32> {
             }
         }
     })
+}
+
+/// GL5: the page plane follows the GPU page path: on over its rows once they are the engine's, off (before Slint
+/// draws there) when they change or go; the buffers the shell let go back to the engine; and once the page held still
+/// SETTLE_MS, its last frame into neoapp's buffers too (one copy), so what shows when the plane can't (a transition,
+/// the shade over NEOWEB) is the page as it is.
+fn plane_sync(app: &App, connection: &mut Connection, m: &mut Model) {
+    let want = m.page_rows.filter(|_| m.page_gl && !m.plane_refused);
+    if m.plane.as_ref().is_some_and(|p| Some(p.rows) != want) {
+        m.plane = None;
+        let _ = app.video_off();
+        let _ = connection.plane(None);
+        app.foreign_changed();
+    }
+    if m.plane.is_none()
+        && let Some(rows @ (_, n)) = want
+    {
+        match plane_on(app, connection, n & !1, &mut m.plane_sets) {
+            Ok(chunks) => {
+                m.plane = Some(PagePlane {
+                    _chunks: chunks,
+                    rows,
+                    h: n & !1,
+                    set: m.plane_sets,
+                    held: [None; PLANES],
+                    shown_at: None,
+                })
+            }
+            Err(e) => {
+                dprintln!(
+                    "neoweb: page plane {}: the GPU page path goes on without it",
+                    e
+                );
+                m.plane_refused = true;
+            }
+        }
+    }
+    let now = e32::time::millis();
+    if let Some(p) = &mut m.plane {
+        for (k, held) in p.held.iter_mut().enumerate() {
+            if held.is_some() && !app.video_holds(k) {
+                let _ = connection.send(Command::FrameShown {
+                    seq: held.take().unwrap_or(0),
+                });
+            }
+        }
+        if p.shown_at.is_some_and(|t| now >= t + SETTLE_MS) {
+            p.shown_at = None;
+            app.foreign_changed();
+        }
+    }
+}
+
+/// GL5: neoui video-plane buffers `h` rows tall (XRGB8888, the surface's width) handed to the engine for the page.
+fn plane_on(
+    app: &App,
+    connection: &Connection,
+    h: i32,
+    sets: &mut u8,
+) -> Result<Vec<e32::chunk::Chunk>, i32> {
+    if h <= 0 {
+        return Err(e32::sys::err::KERR_ARGUMENT);
+    }
+    let w = app.width;
+    let chunks = app.video_buffers(false, w, h as usize)?;
+    let stride = ipc::video_stride(ipc::VIDEO_XRGB8888, w);
+    let handles: Vec<i32> = chunks.iter().map(e32::chunk::Chunk::handle).collect();
+    *sets = sets.wrapping_add(1);
+    if let Err(e) = connection.plane(Some((&handles, w as i32, h, stride as i32))) {
+        let _ = connection.plane(None);
+        return Err(e);
+    }
+    Ok(chunks)
 }
 
 /// GL3: hand the engine neoapp's buffers for the page rows `(top, rows)` and make those rows the engine's in neoapp.
